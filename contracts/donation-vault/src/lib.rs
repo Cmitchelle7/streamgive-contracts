@@ -8,12 +8,9 @@
 #![no_std]
 #![allow(missing_docs)]
 use soroban_sdk::{
-use soroban_sdk::{
     contract, contractclient, contracterror, contractevent, contractimpl, contracttype,
     symbol_short, token, Address, Bytes, BytesN, Env, IntoVal, Map, String, Vec,
 };
-};
-use streamgive_types::Ngo;
 
 use common::{
     INSTANCE_BUMP_AMOUNT, INSTANCE_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT,
@@ -384,15 +381,6 @@ pub struct PendingUpgrade {
 
 mod math;
 
-/// Thin cross-contract interface onto the configured ngo-registry contract.
-/// Uses the locally defined NgoRecord to avoid importing ngo-registry's
-/// contract implementation and causing Wasm entry-point collisions.
-#[contractclient(name = "NgoRegistryClient")]
-#[allow(dead_code)]
-trait NgoRegistryInterface {
-    fn get_ngo(env: Env, owner: Address) -> NgoRecord;
-}
-
 /// Mirrors ngo-registry's `Ngo` record for cross-contract calls.
 /// Declared locally to avoid pulling the registry's contract exports
 /// into this contract's Wasm link unit.
@@ -413,10 +401,12 @@ pub struct NgoRecord {
     pub categories: u32,
     /// The address an ownership transfer has been offered to, if any.
     pub pending_owner: Option<Address>,
+    /// Optional ISO 3166-1 alpha-2 country code set by the owner.
+    pub country_code: Option<String>,
 }
 
 /// Thin cross-contract interface onto the configured ngo-registry contract.
-/// Only the one method `create_stream` needs. See `NgoRecord` for why this
+/// Only the read methods the vault needs. See `NgoRecord` for why this
 /// isn't just imported from the `ngo-registry` crate.
 #[contractclient(name = "NgoRegistryClient")]
 #[allow(dead_code)]
@@ -435,7 +425,7 @@ trait NgoRegistryInterface {
 // Debug and PartialEq let tests assert_eq! on a try_* callΓÇÖs full
 // Result<Result<Stream, _>, _> rather than unwrapping it by hand first,
 // and compare a whole stream at once instead of field by field.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stream {
     /// The address that opened this stream and may cancel or top it up.
     pub donor: Address,
@@ -2007,6 +1997,36 @@ impl DonationVault {
         load_stream(&env, stream_id)
     }
 
+    /// Returns whether a stream record exists for `stream_id`.
+    ///
+    /// Unlike `get_stream`, an unknown id returns `false` instead of
+    /// `Error::StreamNotFound`. Cancelled and drained streams still have stored
+    /// records, so they return `true`. Read-only; requires no authorization.
+    ///
+    /// # Examples
+    ///
+    /// ```rust,no_run
+    /// # use soroban_sdk::{testutils::Address as _, token, Address, Env};
+    /// # use donation_vault::{DonationVault, DonationVaultArgs, DonationVaultClient};
+    /// # let env = Env::default();
+    /// # env.mock_all_auths();
+    /// # let admin = Address::generate(&env);
+    /// # let contract_id = env.register(DonationVault, DonationVaultArgs::__constructor(&admin));
+    /// # let client = DonationVaultClient::new(&env, &contract_id);
+    /// # let token_admin = Address::generate(&env);
+    /// # let sac = env.register_stellar_asset_contract_v2(token_admin.clone());
+    /// # let token_client = token::StellarAssetClient::new(&env, &sac.address());
+    /// # let donor = Address::generate(&env);
+    /// # let ngo = Address::generate(&env);
+    /// # token_client.mint(&donor, &1_000);
+    /// assert!(!client.has_stream(&0));
+    /// let stream_id = client.create_stream(&donor, &ngo, &sac.address(), &1_000, &10);
+    /// assert!(client.has_stream(&stream_id));
+    /// ```
+    pub fn has_stream(env: Env, stream_id: u64) -> bool {
+        env.storage().persistent().has(&DataKey::Stream(stream_id))
+    }
+
     /// Reads multiple streams in a single call, returning one entry per
     /// requested id in the same order (`None` for an id that does not exist).
     /// Read-only; requires no authorization.
@@ -2115,6 +2135,47 @@ impl DonationVault {
             }
         }
         ids
+    }
+
+    /// Returns the total number of streams ever associated with `ngo`.
+    ///
+    /// Counts every entry in the NGO's stream index, including cancelled and
+    /// drained streams, so it is the full size of the list paged by
+    /// `streams_by_ngo`. Transfers remove the stream from the old NGO's index
+    /// and append it to the new NGO's, updating both counts immediately.
+    /// Returns `0` for an NGO that has never had a stream. Read-only; requires
+    /// no authorization.
+    ///
+    /// # Examples
+    ///
+    /// ```rust,no_run
+    /// # use soroban_sdk::{testutils::Address as _, token, Address, Env};
+    /// # use donation_vault::{DonationVault, DonationVaultArgs, DonationVaultClient};
+    /// # let env = Env::default();
+    /// # env.mock_all_auths();
+    /// # let admin = Address::generate(&env);
+    /// # let contract_id = env.register(DonationVault, DonationVaultArgs::__constructor(&admin));
+    /// # let client = DonationVaultClient::new(&env, &contract_id);
+    /// # let token_admin = Address::generate(&env);
+    /// # let sac = env.register_stellar_asset_contract_v2(token_admin.clone());
+    /// # let token_client = token::StellarAssetClient::new(&env, &sac.address());
+    /// # let donor = Address::generate(&env);
+    /// # let ngo = Address::generate(&env);
+    /// # let other = Address::generate(&env);
+    /// # token_client.mint(&donor, &1_000);
+    /// let stream_id = client.create_stream(&donor, &ngo, &sac.address(), &1_000, &10);
+    /// assert_eq!(client.ngo_stream_count(&ngo), 1);
+    /// client.transfer_stream(&stream_id, &other);
+    /// assert_eq!(client.ngo_stream_count(&ngo), 0);
+    /// assert_eq!(client.ngo_stream_count(&other), 1);
+    /// ```
+    pub fn ngo_stream_count(env: Env, ngo: Address) -> u64 {
+        let ngo_streams: Vec<u64> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::NgoStreams(ngo))
+            .unwrap_or_else(|| Vec::new(&env));
+        u64::from(ngo_streams.len())
     }
 
     /// Lists the ids of an NGO's streams that are still live — `Active` or
@@ -3463,18 +3524,9 @@ impl DonationVault {
         deposit: i128,
         rate: i128,
     ) -> Result<u64, Error> {
-let memo = Bytes::new(&env);
+        let memo = Bytes::new(&env);
 
-create_stream_inner(
-    env,
-    donor,
-    ngo,
-    token,
-    deposit,
-    rate,
-    None,
-    memo,
-)
+        create_stream_inner(env, donor, ngo, token, deposit, rate, None, memo)
     }
 
     /// Creates a stream with a cliff: it stays idle until `start`, so nothing
@@ -3533,18 +3585,9 @@ create_stream_inner(
         rate: i128,
         start: u64,
     ) -> Result<u64, Error> {
-let memo = Bytes::new(&env);
+        let memo = Bytes::new(&env);
 
-create_stream_inner(
-    env,
-    donor,
-    ngo,
-    token,
-    deposit,
-    rate,
-    Some(start),
-    memo,
-)
+        create_stream_inner(env, donor, ngo, token, deposit, rate, Some(start), memo)
     }
 
     /// Creates a stream that begins accruing immediately, tagged with an
@@ -4572,11 +4615,8 @@ create_stream_inner(
             .balance
             .checked_sub(amount)
             .ok_or(Error::ArithmeticOverflow)?;
-        if depletes_before_min_duration(
-            remaining_balance,
-            stream.rate,
-            min_duration_seconds(&env),
-        ) {
+        if depletes_before_min_duration(remaining_balance, stream.rate, min_duration_seconds(&env))
+        {
             return Err(Error::StreamTooShort);
         }
 

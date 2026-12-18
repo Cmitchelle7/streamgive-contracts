@@ -490,6 +490,36 @@ fn list_approvers_is_empty_by_default() {
 }
 
 #[test]
+fn approver_count_tracks_adds_and_removes() {
+    let (env, client, _admin) = setup();
+    let first = Address::generate(&env);
+    let second = Address::generate(&env);
+
+    assert_eq!(client.approver_count(), 0);
+
+    client.add_approver(&first);
+    assert_eq!(client.approver_count(), 1);
+    client.add_approver(&second);
+    assert_eq!(client.approver_count(), 2);
+    assert_eq!(
+        client.approver_count(),
+        u64::from(client.list_approvers().len())
+    );
+
+    // A rejected duplicate add must leave the count unchanged.
+    assert_eq!(
+        client.try_add_approver(&first),
+        Err(Ok(Error::AlreadyApprover))
+    );
+    assert_eq!(client.approver_count(), 2);
+
+    client.remove_approver(&first);
+    assert_eq!(client.approver_count(), 1);
+    client.remove_approver(&second);
+    assert_eq!(client.approver_count(), 0);
+}
+
+#[test]
 fn add_approver_lists_approver_and_publishes_event() {
     let (env, client, _admin) = setup();
     let reviewer = Address::generate(&env);

@@ -72,6 +72,7 @@ for what works while the vault is paused, and the
 | `create_stream_with_start` | Donor | As `create_stream`. |
 | `create_stream_with_memo` | Donor | As `create_stream`. |
 | `set_memo` | Donor | The stream's donor. Rejected on a cancelled stream. |
+| `reduce_balance` | Donor | The stream's donor. Returns unspent balance while keeping the stream active. |
 | `top_up` | Donor | The stream's donor. |
 | `modify_rate` | Donor | The stream's donor. |
 | `transfer_stream` | Donor | The stream's donor. |
@@ -90,11 +91,13 @@ for what works while the vault is paused, and the
 | `admin` | Anyone | View. |
 | `pending_admin` | Anyone | View. |
 | `get_stream` | Anyone | View. |
+| `has_stream` | Anyone | View. |
 | `get_streams` | Anyone | View. |
 | `streams_by_donor` | Anyone | View. |
 | `donor_totals` | Anyone | View. |
 | `donor_stream_count` | Anyone | View. Counts every stream the donor has created, cancelled ones included. |
 | `streams_by_ngo` | Anyone | View. |
+| `ngo_stream_count` | Anyone | View. Counts every stream associated with the NGO, including cancelled and drained ones. |
 | `active_streams_by_ngo` | Anyone | View. Pages only `Active` and `Paused` streams. |
 | `stream_count` | Anyone | View. |
 | `pending_accrual` | Anyone | View. |
@@ -161,21 +164,20 @@ for what works while the vault is paused, and the
 | `cancel_owner_transfer` | NGO | The `owner` argument signs. |
 | `accept_owner_transfer` | Pending NGO owner | The `new_owner` argument signs. Step 2 of an owner transfer. |
 | `set_country_code` | NGO | The `owner` argument signs. |
-| `propose_owner_transfer` | NGO | The `current_owner` argument signs. |
-| `accept_owner_transfer` | NGO | The `new_owner` argument signs. |
-| `cancel_owner_transfer` | NGO | The `owner` argument signs. |
 | `touch_ngo` | Anyone | TTL bump only. |
 | `admin` | Anyone | View. |
 | `pending_admin` | Anyone | View. |
 | `total_ngos` | Anyone | View. |
 | `is_approver` | Anyone | View. |
 | `list_approvers` | Anyone | View. |
+| `approver_count` | Anyone | View. |
 | `list_ngos` | Anyone | View. |
 | `list_ngos_page` | Anyone | View. |
 | `metadata_uri` | Anyone | View. |
 | `owner_by_name` | Anyone | View. |
 | `categories` | Anyone | View. |
 | `get_ngo` | Anyone | View. |
+| `is_registered` | Anyone | View. |
 | `is_verified` | Anyone | View. |
 | `ngo_count` | Anyone | View. |
 | `verified_count` | Anyone | View. |
