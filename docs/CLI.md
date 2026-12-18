@@ -20,6 +20,7 @@ export TREASURY=treasury-testnet
 export VAULT_ID="REPLACE_WITH_DONATION_VAULT_CONTRACT_ID"
 export REGISTRY_ID="REPLACE_WITH_NGO_REGISTRY_CONTRACT_ID"
 export TOKEN_ID="REPLACE_WITH_TOKEN_CONTRACT_ID"
+export NEW_WASM_HASH="REPLACE_WITH_NEW_WASM_HASH"
 
 export ADMIN_ADDRESS="$(stellar keys address "$ADMIN")"
 export DONOR_ADDRESS="$(stellar keys address "$DONOR")"
@@ -33,6 +34,10 @@ should be explicit `G...` addresses. Contract arguments such as `--registry`
 and `--token` use `C...` contract IDs. Replace the `REPLACE_WITH_...` values
 above with the contract IDs from your testnet deployment before running the
 commands.
+
+`NEW_WASM_HASH` is the 64-character hex Wasm hash of a replacement contract
+build, as returned by `stellar contract upload` or computed from the release
+`.wasm` file.
 
 ## Initialize
 
@@ -58,6 +63,24 @@ approver signs the request; set `--source` to that approver's identity and
 ```sh
 stellar contract invoke --id "$REGISTRY_ID" --source "$ADMIN" --network "$NETWORK" \
   -- approve_ngo --approver "$ADMIN_ADDRESS" --ngo_owner "$NGO_ADDRESS"
+```
+
+## Reject or revoke an NGO
+
+The admin or a listed registry approver signs. Set `--source` to that
+approver's identity and pass the same address to `--approver`.
+
+`reject_ngo` declines an unverified application, removes its registry entry so
+the NGO can apply again, and records the opaque `--reason_code` in the emitted
+event. `revoke_ngo` reverses an approval, leaving the entry registered but
+unverified:
+
+```sh
+stellar contract invoke --id "$REGISTRY_ID" --source "$ADMIN" --network "$NETWORK" \
+  -- reject_ngo --approver "$ADMIN_ADDRESS" --ngo_owner "$NGO_ADDRESS" --reason_code 3
+
+stellar contract invoke --id "$REGISTRY_ID" --source "$ADMIN" --network "$NETWORK" \
+  -- revoke_ngo --approver "$ADMIN_ADDRESS" --ngo_owner "$NGO_ADDRESS"
 ```
 
 ## Create a stream
@@ -141,3 +164,34 @@ stellar contract invoke --id "$VAULT_ID" --source "$ADMIN" --network "$NETWORK" 
 argument names for your installed CLI version, append `--help` after its name,
 for example `-- set_fee_bps --help`. For simulation without submitting, add
 `--send=no` before `--`.
+
+## Timelocked contract upgrades
+
+Only the contract admin can propose, execute, or cancel an upgrade. Set
+`--source` to the admin identity. `propose_upgrade` records the replacement
+Wasm hash as pending; `execute_upgrade` succeeds once the configured
+`upgrade_delay` has elapsed, and `cancel_upgrade` withdraws a pending proposal
+without upgrading.
+
+Both contracts expose the same upgrade flow. Use `$VAULT_ID` for
+`donation-vault` or `$REGISTRY_ID` for `ngo-registry`:
+
+```sh
+stellar contract invoke --id "$VAULT_ID" --source "$ADMIN" --network "$NETWORK" \
+  -- propose_upgrade --new_wasm_hash "$NEW_WASM_HASH"
+
+stellar contract invoke --id "$VAULT_ID" --source "$ADMIN" --network "$NETWORK" \
+  -- execute_upgrade
+
+stellar contract invoke --id "$VAULT_ID" --source "$ADMIN" --network "$NETWORK" \
+  -- cancel_upgrade
+
+stellar contract invoke --id "$REGISTRY_ID" --source "$ADMIN" --network "$NETWORK" \
+  -- propose_upgrade --new_wasm_hash "$NEW_WASM_HASH"
+
+stellar contract invoke --id "$REGISTRY_ID" --source "$ADMIN" --network "$NETWORK" \
+  -- execute_upgrade
+
+stellar contract invoke --id "$REGISTRY_ID" --source "$ADMIN" --network "$NETWORK" \
+  -- cancel_upgrade
+```
