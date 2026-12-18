@@ -442,6 +442,30 @@ fn allowed_tokens_is_empty_when_unconfigured() {
 }
 
 #[test]
+fn allowed_tokens_stays_unchanged_when_token_fees_change() {
+    let s = setup();
+    let allowed_tokens = soroban_sdk::vec![&s.env, s.token.address.clone()];
+    // Seed the configured allowlist since there is no public setter.
+    s.env.as_contract(&s.client.address, || {
+        s.env
+            .storage()
+            .instance()
+            .set(&DataKey::AllowedTokens, &allowed_tokens);
+    });
+    s.client.set_treasury(&Address::generate(&s.env));
+    let other_token = Address::generate(&s.env);
+
+    assert_eq!(s.client.allowed_tokens(), allowed_tokens);
+
+    s.client.set_token_fee_bps(&s.token.address, &100);
+    s.client.set_token_fee_bps(&other_token, &200);
+    assert_eq!(s.client.allowed_tokens(), allowed_tokens);
+
+    s.client.clear_token_fee_bps(&s.token.address);
+    assert_eq!(s.client.allowed_tokens(), allowed_tokens);
+}
+
+#[test]
 fn accept_admin_without_proposal_fails() {
     let s = setup();
     let result = s.client.try_accept_admin();
@@ -1369,20 +1393,17 @@ fn set_fee_bps_rejects_over_cap() {
 }
 
 #[test]
-fn set_fee_bps_boundary_exact_max_succeeds() {
+fn set_fee_bps_enforces_advertised_max() {
     let s = setup();
     s.client.set_treasury(&Address::generate(&s.env));
+    let max_fee_bps = s.client.max_fee_bps();
 
-    // Exactly 1 000 bps (10%) is the maximum allowed fee â€” it must be
-    // accepted and stored faithfully.
-    s.client.set_fee_bps(&1_000);
-    assert_eq!(s.client.fee_bps(), 1_000);
+    s.client.set_fee_bps(&max_fee_bps);
+    assert_eq!(s.client.fee_bps(), max_fee_bps);
 
-    // One basis point above the cap must still be rejected with FeeTooHigh
-    // specifically, not just any error, so an off-by-one in the guard
-    // can't hide behind a different error path.
-    let result = s.client.try_set_fee_bps(&1_001);
+    let result = s.client.try_set_fee_bps(&(max_fee_bps + 1));
     assert_eq!(result, Err(Ok(Error::FeeTooHigh)));
+    assert_eq!(s.client.fee_bps(), max_fee_bps);
 }
 
 #[test]
