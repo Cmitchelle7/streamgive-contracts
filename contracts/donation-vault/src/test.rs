@@ -8324,10 +8324,7 @@ fn legacy_stream_layout_is_lazily_migrated_to_stream_v2() {
     assert!(!migrated.is_cancelled());
 
     s.env.as_contract(&s.client.address, || {
-        let stored: Option<Stream> = s.env
-            .storage()
-            .persistent()
-            .get(&DataKey::StreamV2(999u64));
+        let stored: Option<Stream> = s.env.storage().persistent().get(&DataKey::StreamV2(999u64));
         assert_eq!(stored, Some(migrated));
     });
 }
@@ -8335,8 +8332,8 @@ fn legacy_stream_layout_is_lazily_migrated_to_stream_v2() {
 #[test]
 fn legacy_cancelled_stream_migrates_with_cancellation_derived_from_status() {
     let s = setup();
-    let raw: Val = legacy_stream_map(&s, StreamStatus::Cancelled, true, 0, 0, 1_000)
-        .into_val(&s.env);
+    let raw: Val =
+        legacy_stream_map(&s, StreamStatus::Cancelled, true, 0, 0, 1_000).into_val(&s.env);
 
     s.env.as_contract(&s.client.address, || {
         s.env
