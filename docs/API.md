@@ -95,6 +95,11 @@ abort the invocation.
 | `sweep_surplus_to` | `token: Address, amount: i128, destination: Address` / `Result<(), Error>` | admin | `InvalidSweepDestination`, `SweepExceedsSurplus`, `InvalidAmount`, `ContractPaused`, `AdminRenounced` | `sweep` |
 | `upgrade` | `new_wasm_hash: BytesN<32>` / `Result<(), Error>` | admin | `UpgradeTimelockEnabled`, `AdminRenounced` | `upgrade` |
 
+`Stream` carries `status: StreamStatus` and no separate `cancelled` field.
+Cancellation is derived from `status == StreamStatus::Cancelled` (or
+`Stream::is_cancelled()` in Rust). Legacy stream entries are migrated on read to
+`DataKey::StreamV2(u64)`.
+
 ## ngo-registry
 
 The registry follows the same `admin` and pending-admin meanings. `get_ngo`

@@ -203,7 +203,7 @@ fn full_lifecycle_create_accrue_withdraw_cancel() {
     let stream = s.client.get_stream(&stream_id);
     assert_eq!(stream.balance, 0);
     assert_eq!(stream.rate, 0);
-    assert!(stream.cancelled);
+    assert_eq!(stream.status, StreamStatus::Cancelled);
 }
 
 #[test]
@@ -998,7 +998,10 @@ fn pause_blocks_fund_movement_but_allows_cancel_and_queries() {
     assert_eq!(s.token.balance(&s.donor), 3_400);
 
     // Read-only operations still work
-    assert!(s.client.get_stream(&stream_id).cancelled);
+    assert_eq!(
+        s.client.get_stream(&stream_id).status,
+        StreamStatus::Cancelled
+    );
     assert_eq!(s.client.pending_accrual(&stream_id2), 0);
     assert_eq!(s.client.depletion_time(&stream_id2), None);
     assert_eq!(s.client.total_donated(), 1_500);
@@ -1849,7 +1852,7 @@ fn withdraw_and_cancel_on_fully_drained_stream_are_no_ops() {
     assert_eq!(stream.balance, 0);
     assert_eq!(stream.withdrawn, 1_000);
     // Drained by withdrawal, not cancelled â€” the rate is still live.
-    assert!(!stream.cancelled);
+    assert_eq!(stream.status, StreamStatus::Drained);
     assert_eq!(stream.rate, 10);
 
     // More time passes, but there's nothing left to accrue.
@@ -1859,8 +1862,8 @@ fn withdraw_and_cancel_on_fully_drained_stream_are_no_ops() {
     assert_eq!(result, Err(Ok(Error::NothingToWithdraw)));
 
     // Cancelling a drained stream settles and refunds nothing, but it does
-    // flip `cancelled` â€” the one bit that distinguishes it from a stream
-    // that merely ran dry.
+    // flip `status` to `Cancelled` â€” the one bit that distinguishes it from a
+    // stream that merely ran dry.
     let refund = s.client.cancel_stream(&stream_id);
     assert_eq!(refund, 0);
     assert_eq!(s.token.balance(&s.ngo), 1_000);
@@ -1870,7 +1873,7 @@ fn withdraw_and_cancel_on_fully_drained_stream_are_no_ops() {
     assert_eq!(stream.balance, 0);
     assert_eq!(stream.rate, 0);
     assert_eq!(stream.withdrawn, 1_000);
-    assert!(stream.cancelled);
+    assert_eq!(stream.status, StreamStatus::Cancelled);
 }
 
 #[test]
@@ -1893,7 +1896,7 @@ fn cancel_stream_twice_is_harmless() {
     assert_eq!(stream.balance, 0);
     assert_eq!(stream.rate, 0);
     assert_eq!(stream.withdrawn, 500);
-    assert!(stream.cancelled);
+    assert_eq!(stream.status, StreamStatus::Cancelled);
 
     // Cancelling again returns StreamCancelled error without rewriting storage
     // or resetting last_update, maintaining consistency with top_up and modify_rate.
@@ -1912,7 +1915,7 @@ fn cancel_stream_twice_is_harmless() {
     assert_eq!(stream_after.balance, 0);
     assert_eq!(stream_after.rate, 0);
     assert_eq!(stream_after.withdrawn, 500);
-    assert!(stream_after.cancelled);
+    assert_eq!(stream_after.status, StreamStatus::Cancelled);
     assert_eq!(stream_after.last_update, last_update_before_second_cancel);
 }
 
@@ -2013,7 +2016,7 @@ fn pause_stream_on_a_drained_stream_returns_stream_drained() {
     assert_eq!(s.client.withdraw(&stream_id), 1_000);
     let stream = s.client.get_stream(&stream_id);
     assert_eq!(stream.status, StreamStatus::Drained);
-    assert!(!stream.cancelled);
+    assert!(!stream.is_cancelled());
 
     assert_eq!(
         s.client.try_pause_stream(&stream_id),
@@ -2055,14 +2058,14 @@ fn pause_stream_on_an_empty_stream_returns_stream_empty() {
     // An Active stream with a zero balance cannot be reached through the entry
     // points (they mark it Drained), so write the record directly.
     s.env.as_contract(&s.client.address, || {
-        let key = DataKey::Stream(stream_id);
+        let key = DataKey::StreamV2(stream_id);
         let mut stream: Stream = s.env.storage().persistent().get(&key).unwrap();
         stream.balance = 0;
         s.env.storage().persistent().set(&key, &stream);
     });
     let stream = s.client.get_stream(&stream_id);
     assert_eq!(stream.status, StreamStatus::Active);
-    assert!(!stream.cancelled);
+    assert!(!stream.is_cancelled());
 
     assert_eq!(
         s.client.try_pause_stream(&stream_id),
@@ -2287,7 +2290,6 @@ fn create_stream_stores_every_field() {
             last_update: 12_345,
             memo: Bytes::new(&s.env),
             status: StreamStatus::Active,
-            cancelled: false,
         }
     );
 }
@@ -2548,7 +2550,7 @@ fn stream_ttl(s: &Setup, stream_id: u64) -> u32 {
         s.env
             .storage()
             .persistent()
-            .get_ttl(&DataKey::Stream(stream_id))
+            .get_ttl(&DataKey::StreamV2(stream_id))
     })
 }
 
@@ -2820,7 +2822,7 @@ fn renounce_admin_without_admin_fails() {
 /// edge of i128 â€” no real token supply could get it there.
 fn overwrite_stream(s: &Setup, stream_id: u64, edit: impl FnOnce(&mut Stream)) {
     s.env.as_contract(&s.client.address, || {
-        let key = DataKey::Stream(stream_id);
+        let key = DataKey::StreamV2(stream_id);
         let mut stream: Stream = s.env.storage().persistent().get(&key).unwrap();
         edit(&mut stream);
         s.env.storage().persistent().set(&key, &stream);
@@ -3831,7 +3833,10 @@ fn cancel_before_cliff_refunds_whole_deposit() {
     assert_eq!(refund, 1_000);
     assert_eq!(s.token.balance(&s.donor), 1_000);
     assert_eq!(s.token.balance(&s.ngo), 0);
-    assert!(s.client.get_stream(&stream_id).cancelled);
+    assert_eq!(
+        s.client.get_stream(&stream_id).status,
+        StreamStatus::Cancelled
+    );
 }
 
 #[test]
@@ -4882,7 +4887,7 @@ fn transfer_stream_settles_accrual_to_old_ngo_and_points_at_new_ngo() {
     assert_eq!(stream.balance, 500);
     assert_eq!(stream.withdrawn, 500);
     assert_eq!(stream.rate, 10);
-    assert!(!stream.cancelled);
+    assert!(!stream.is_cancelled());
 
     // Further accrual now flows to the new NGO.
     s.env.ledger().with_mut(|l| l.timestamp += 20);
@@ -5382,8 +5387,14 @@ fn streams_by_ngo_pages_keep_cancelled_ids_and_next_position() {
     let cancelled_second = ids.get(MAX_STREAMS_BY_NGO + 1).unwrap();
     s.client.cancel_stream(&cancelled_first);
     s.client.cancel_stream(&cancelled_second);
-    assert!(s.client.get_stream(&cancelled_first).cancelled);
-    assert!(s.client.get_stream(&cancelled_second).cancelled);
+    assert_eq!(
+        s.client.get_stream(&cancelled_first).status,
+        StreamStatus::Cancelled
+    );
+    assert_eq!(
+        s.client.get_stream(&cancelled_second).status,
+        StreamStatus::Cancelled
+    );
 
     let start = 0u32;
     let page = s.client.streams_by_ngo(&s.ngo, &start, &MAX_STREAMS_BY_NGO);
@@ -6305,7 +6316,7 @@ fn rescue_stream_refunds_donor_and_updates_state_and_emits_event() {
     let stream = s.client.get_stream(&stream_id);
     assert_eq!(stream.balance, 0);
     assert_eq!(stream.rate, 0);
-    assert!(stream.cancelled);
+    assert!(stream.is_cancelled());
     assert_eq!(stream.status, StreamStatus::Cancelled);
     assert_eq!(stream.last_update, s.env.ledger().timestamp());
     assert_eq!(stream.withdrawn, 0);
@@ -7300,7 +7311,10 @@ fn cancel_and_withdraw_still_work_for_stream_whose_ngo_was_revoked() {
     let refund = s.client.cancel_stream(&stream_id);
     assert_eq!(refund, 800);
     assert_eq!(s.token.balance(&s.donor), 1_800);
-    assert!(s.client.get_stream(&stream_id).cancelled);
+    assert_eq!(
+        s.client.get_stream(&stream_id).status,
+        StreamStatus::Cancelled
+    );
 }
 
 #[test]
@@ -7887,7 +7901,7 @@ fn withdraw_batch_with_cancelled_stream_skips_cancelled_accrual() {
         .client
         .create_stream(&s.donor, &s.ngo, &s.token.address, &1_000, &10);
 
-    // Cancel s1: donor refunded 1000, s1 rate=0, balance=0, cancelled=true
+    // Cancel s1: donor refunded 1000, s1 rate=0, balance=0, status=Cancelled
     s.client.cancel_stream(&s1);
 
     s.env.ledger().with_mut(|l| l.timestamp += 20);
@@ -7901,7 +7915,7 @@ fn withdraw_batch_with_cancelled_stream_skips_cancelled_accrual() {
     assert_eq!(amounts.get(1), Some(200));
 
     let stream1 = s.client.get_stream(&s1);
-    assert!(stream1.cancelled);
+    assert_eq!(stream1.status, StreamStatus::Cancelled);
     assert_eq!(stream1.balance, 0);
 
     let stream2 = s.client.get_stream(&s2);
@@ -8162,9 +8176,8 @@ fn withdraw_honours_payout_address_change_between_withdrawals() {
 
 /// The current `Stream` layout, in the order `#[contracttype]` encodes it.
 /// Update this list together with the struct â€” the test below fails otherwise.
-const STREAM_FIELDS: [&str; 12] = [
+const STREAM_FIELDS: [&str; 11] = [
     "balance",
-    "cancelled",
     "created_at",
     "donor",
     "last_update",
@@ -8192,7 +8205,6 @@ fn stream_storage_layout_is_pinned() {
         last_update: 1,
         memo: Bytes::new(&s.env),
         status: StreamStatus::Active,
-        cancelled: false,
     };
 
     let val: Val = stream.into_val(&s.env);
@@ -8263,6 +8275,109 @@ fn previous_stream_layout_is_not_decodable_by_current_code() {
     );
 }
 
+fn legacy_stream_map(
+    s: &Setup,
+    status: StreamStatus,
+    cancelled: bool,
+    rate: i128,
+    balance: i128,
+    withdrawn: i128,
+) -> Map<Symbol, Val> {
+    let mut old = Map::<Symbol, Val>::new(&s.env);
+    old.set(symbol_short!("donor"), s.donor.clone().into_val(&s.env));
+    old.set(symbol_short!("ngo"), s.ngo.clone().into_val(&s.env));
+    old.set(
+        symbol_short!("token"),
+        s.token.address.clone().into_val(&s.env),
+    );
+    old.set(symbol_short!("rate"), rate.into_val(&s.env));
+    old.set(symbol_short!("balance"), balance.into_val(&s.env));
+    old.set(symbol_short!("withdrawn"), withdrawn.into_val(&s.env));
+    old.set(Symbol::new(&s.env, "created_at"), 1u64.into_val(&s.env));
+    old.set(Symbol::new(&s.env, "start"), 1u64.into_val(&s.env));
+    old.set(Symbol::new(&s.env, "last_update"), 1u64.into_val(&s.env));
+    old.set(symbol_short!("memo"), Bytes::new(&s.env).into_val(&s.env));
+    old.set(symbol_short!("status"), status.into_val(&s.env));
+    old.set(Symbol::new(&s.env, "cancelled"), cancelled.into_val(&s.env));
+    old
+}
+
+#[test]
+fn legacy_stream_layout_is_lazily_migrated_to_stream_v2() {
+    let s = setup();
+    let raw: Val =
+        legacy_stream_map(&s, StreamStatus::Active, false, 10, 1_000, 0).into_val(&s.env);
+
+    s.env.as_contract(&s.client.address, || {
+        s.env
+            .storage()
+            .persistent()
+            .set(&DataKey::Stream(999u64), &raw);
+    });
+
+    let migrated = s.client.get_stream(&999u64);
+    assert_eq!(migrated.donor, s.donor);
+    assert_eq!(migrated.ngo, s.ngo);
+    assert_eq!(migrated.token, s.token.address);
+    assert_eq!(migrated.rate, 10);
+    assert_eq!(migrated.balance, 1_000);
+    assert_eq!(migrated.withdrawn, 0);
+    assert_eq!(migrated.status, StreamStatus::Active);
+    assert!(!migrated.is_cancelled());
+
+    s.env.as_contract(&s.client.address, || {
+        let stored: Option<Stream> = s.env
+            .storage()
+            .persistent()
+            .get(&DataKey::StreamV2(999u64));
+        assert_eq!(stored, Some(migrated));
+    });
+}
+
+#[test]
+fn legacy_cancelled_stream_migrates_with_cancellation_derived_from_status() {
+    let s = setup();
+    let raw: Val = legacy_stream_map(&s, StreamStatus::Cancelled, true, 0, 0, 1_000)
+        .into_val(&s.env);
+
+    s.env.as_contract(&s.client.address, || {
+        s.env
+            .storage()
+            .persistent()
+            .set(&DataKey::Stream(1_000u64), &raw);
+    });
+
+    let migrated = s.client.get_stream(&1_000u64);
+    assert_eq!(migrated.status, StreamStatus::Cancelled);
+    assert!(migrated.is_cancelled());
+    assert_eq!(migrated.balance, 0);
+    assert_eq!(migrated.rate, 0);
+    assert_eq!(migrated.withdrawn, 1_000);
+}
+
+#[test]
+fn legacy_cancelled_flag_does_not_override_status_during_migration() {
+    let s = setup();
+    let stale_cancelled: Val =
+        legacy_stream_map(&s, StreamStatus::Active, true, 10, 1_000, 0).into_val(&s.env);
+    let stale_not_cancelled: Val =
+        legacy_stream_map(&s, StreamStatus::Cancelled, false, 0, 0, 1_000).into_val(&s.env);
+
+    s.env.as_contract(&s.client.address, || {
+        let storage = s.env.storage().persistent();
+        storage.set(&DataKey::Stream(1_001u64), &stale_cancelled);
+        storage.set(&DataKey::Stream(1_002u64), &stale_not_cancelled);
+    });
+
+    let active = s.client.get_stream(&1_001u64);
+    assert_eq!(active.status, StreamStatus::Active);
+    assert!(!active.is_cancelled());
+
+    let cancelled = s.client.get_stream(&1_002u64);
+    assert_eq!(cancelled.status, StreamStatus::Cancelled);
+    assert!(cancelled.is_cancelled());
+}
+
 // =============================================================================
 // Issue #299: per-token fee overrides survive TTL advancement
 // =============================================================================
@@ -8328,7 +8443,7 @@ fn modify_rate_and_top_up_on_a_drained_stream() {
     let drained = s.client.get_stream(&stream_id);
     assert_eq!(drained.balance, 0);
     assert_eq!(drained.status, StreamStatus::Drained);
-    assert!(!drained.cancelled);
+    assert!(!drained.is_cancelled());
 
     // modify_rate on a drained (but not cancelled) stream is allowed. It does
     // not revive the stream's status: balance is still zero, so it stays
@@ -8339,7 +8454,7 @@ fn modify_rate_and_top_up_on_a_drained_stream() {
     assert_eq!(after_modify.rate, 20);
     assert_eq!(after_modify.balance, 0);
     assert_eq!(after_modify.status, StreamStatus::Drained);
-    assert!(!after_modify.cancelled);
+    assert!(!after_modify.is_cancelled());
 
     // top_up is allowed, adds balance, and reactivates the drained stream.
     let top_up = s.client.try_top_up(&stream_id, &500);
@@ -8348,7 +8463,7 @@ fn modify_rate_and_top_up_on_a_drained_stream() {
     assert_eq!(after_top_up.balance, 500);
     assert_eq!(after_top_up.rate, 20);
     assert_eq!(after_top_up.status, StreamStatus::Active);
-    assert!(!after_top_up.cancelled);
+    assert!(!after_top_up.is_cancelled());
 
     // The new balance accrues at the new rate.
     s.env.ledger().with_mut(|l| l.timestamp += 10);
@@ -8375,7 +8490,7 @@ fn settle_marks_stream_drained_when_balance_reaches_zero() {
     assert_eq!(stream.balance, 0);
     assert_eq!(stream.rate, 20);
     assert_eq!(stream.status, StreamStatus::Drained);
-    assert!(!stream.cancelled);
+    assert!(!stream.is_cancelled());
 
     // Verify the NGO received all accrued funds
     assert_eq!(s.token.balance(&s.ngo), 1_000);

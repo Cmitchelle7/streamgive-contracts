@@ -105,6 +105,39 @@ stellar contract invoke --id "$VAULT_ID" --source "$NGO" --network "$NETWORK" \
   -- withdraw --stream_id 0
 ```
 
+## Manage a donor's stream
+
+The stream's donor must sign each of these calls; the NGO cannot top up,
+change the rate, or cancel a stream. Replace `0` with the stream ID returned
+by `create_stream`.
+
+`top_up` adds funds to the stream. `amount` is in the token's smallest units
+and must meet the vault's minimum deposit; anything already accrued settles
+to the NGO first:
+
+```sh
+stellar contract invoke --id "$VAULT_ID" --source "$DONOR" --network "$NETWORK" \
+  -- top_up --stream_id 0 --amount 50000000
+```
+
+`modify_rate` changes the per-second rate. Accrued funds settle at the old
+rate first, and `new_rate` is in the token's smallest units per second. A
+rate increase also requires the stream's NGO to still be verified when a
+registry is configured:
+
+```sh
+stellar contract invoke --id "$VAULT_ID" --source "$DONOR" --network "$NETWORK" \
+  -- modify_rate --stream_id 0 --new_rate 2000
+```
+
+`cancel_stream` settles accrued funds to the NGO, refunds the unspent balance
+to the donor, and closes the stream permanently:
+
+```sh
+stellar contract invoke --id "$VAULT_ID" --source "$DONOR" --network "$NETWORK" \
+  -- cancel_stream --stream_id 0
+```
+
 ## Pause or resume the vault
 
 Only the vault admin can pause or unpause it:
