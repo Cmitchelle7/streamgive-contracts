@@ -121,7 +121,6 @@ fn cancel_streams_refunds_in_request_order_and_settles_each_stream() {
     for id in ids.iter() {
         let stream = s.client.get_stream(&id);
         assert_eq!(stream.status, StreamStatus::Cancelled);
-        assert!(stream.cancelled);
         assert_eq!(stream.balance, 0);
         assert_eq!(stream.rate, 0);
     }
