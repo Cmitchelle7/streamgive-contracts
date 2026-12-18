@@ -57,6 +57,8 @@ for what works while the vault is paused, and the
 | `clear_max_rate` | Admin | |
 | `set_max_deposit_per_stream` | Admin | |
 | `clear_max_deposit_per_stream` | Admin | |
+| `set_token_cap` | Admin | |
+| `clear_token_cap` | Admin | |
 | `set_min_duration` | Admin | |
 | `set_registry` | Admin | |
 | `clear_registry` | Admin | |
@@ -72,6 +74,7 @@ for what works while the vault is paused, and the
 | `create_stream_with_start` | Donor | As `create_stream`. |
 | `create_stream_with_memo` | Donor | As `create_stream`. |
 | `set_memo` | Donor | The stream's donor. Rejected on a cancelled stream. |
+| `reduce_balance` | Donor | The stream's donor. Returns unspent balance while keeping the stream active. |
 | `top_up` | Donor | The stream's donor. |
 | `modify_rate` | Donor | The stream's donor. |
 | `transfer_stream` | Donor | The stream's donor. |
@@ -115,7 +118,9 @@ for what works while the vault is paused, and the
 | `max_streams_per_donor` | Anyone | View. |
 | `max_rate` | Anyone | View. |
 | `max_deposit_per_stream` | Anyone | View. |
+| `token_cap` | Anyone | View. |
 | `min_duration` | Anyone | View. |
+| `max_memo_len` | Anyone | View. |
 | `registry` | Anyone | View. |
 | `payout_address` | Anyone | View. |
 | `upgrade_delay` | Anyone | View. |
@@ -161,9 +166,6 @@ for what works while the vault is paused, and the
 | `cancel_owner_transfer` | NGO | The `owner` argument signs. |
 | `accept_owner_transfer` | Pending NGO owner | The `new_owner` argument signs. Step 2 of an owner transfer. |
 | `set_country_code` | NGO | The `owner` argument signs. |
-| `propose_owner_transfer` | NGO | The `current_owner` argument signs. |
-| `accept_owner_transfer` | NGO | The `new_owner` argument signs. |
-| `cancel_owner_transfer` | NGO | The `owner` argument signs. |
 | `bump_ngo_ttl` | Anyone | TTL bump only. |
 | `admin` | Anyone | View. |
 | `pending_admin` | Anyone | View. |
@@ -174,8 +176,10 @@ for what works while the vault is paused, and the
 | `list_ngos_page` | Anyone | View. |
 | `metadata_uri` | Anyone | View. |
 | `owner_by_name` | Anyone | View. |
+| `is_name_available` | Anyone | View. Reports whether `name` is valid and unused after `register` normalization. |
 | `categories` | Anyone | View. |
 | `get_ngo` | Anyone | View. |
+| `pending_owner` | Anyone | View. |
 | `is_verified` | Anyone | View. |
 | `ngo_count` | Anyone | View. |
 | `verified_count` | Anyone | View. |
