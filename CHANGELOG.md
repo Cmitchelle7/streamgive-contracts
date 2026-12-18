@@ -37,6 +37,13 @@ This project does not yet follow a formal versioning scheme — each contract's
 
 ### Changed
 
+- **BREAKING** `donation-vault`: `Stream` no longer stores the redundant
+  `cancelled` boolean; cancellation is derived from
+  `status == StreamStatus::Cancelled` (or `Stream::is_cancelled()`). Existing
+  12-field `DataKey::Stream(u64)` entries are lazily migrated to the 11-field
+  `DataKey::StreamV2(u64)` layout on first access, so no manual migration call
+  is required. Integrators decoding `Stream` must remove the `cancelled` field
+  and use `status`. See issue #466.
 - `ngo-registry`: split the 4,500-line `src/test.rs` into `src/tests/` modules for
   registration, verification, admin and paging, with shared fixtures in
   `tests/helpers.rs`. Same 244 tests; no behaviour change. See issue #395.
@@ -47,6 +54,9 @@ This project does not yet follow a formal versioning scheme — each contract's
 
 ### Added
 
+- `donation-vault`: root `examples/donation_walkthrough.rs`, an end-to-end
+  commented walkthrough that registers and approves an NGO, creates a stream,
+  advances ledger time, withdraws, and cancels. See issue #471.
 - `donation-vault`: read-only `preview_stream` view returning the estimated
   stream duration, the effective fee, and the first validation error before a
   stream is created. Shares its token/amount and configured-limit checks with

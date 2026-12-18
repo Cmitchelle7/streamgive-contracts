@@ -483,10 +483,55 @@ pub struct Stream {
     /// Explicit lifecycle state. Set to Active at creation, Cancelled on
     /// cancel_stream, and Drained when withdraw brings balance to zero.
     pub status: StreamStatus,
-    /// Set once by `cancel_stream`, never unset. Distinguishes a cancelled
-    /// stream (`rate == 0`, `balance == 0`) from one that simply ran dry
-    /// and was withdrawn in full (`balance == 0` but `rate` unchanged).
-    pub cancelled: bool,
+}
+
+impl Stream {
+    /// Returns whether this stream has been cancelled.
+    ///
+    /// Cancellation is stored only as [`StreamStatus::Cancelled`], so this
+    /// helper cannot disagree with [`Stream::status`].
+    pub fn is_cancelled(&self) -> bool {
+        self.status == StreamStatus::Cancelled
+    }
+}
+
+/// The 12-field stream layout written under `DataKey::Stream` before the
+/// redundant `cancelled` flag was removed. Kept only so reads can lazily
+/// migrate existing entries to the current [`Stream`] layout under
+/// `DataKey::StreamV2`.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+struct LegacyStream {
+    donor: Address,
+    ngo: Address,
+    token: Address,
+    rate: i128,
+    balance: i128,
+    withdrawn: i128,
+    created_at: u64,
+    start: u64,
+    last_update: u64,
+    memo: Bytes,
+    status: StreamStatus,
+    cancelled: bool,
+}
+
+impl From<LegacyStream> for Stream {
+    fn from(legacy: LegacyStream) -> Self {
+        Self {
+            donor: legacy.donor,
+            ngo: legacy.ngo,
+            token: legacy.token,
+            rate: legacy.rate,
+            balance: legacy.balance,
+            withdrawn: legacy.withdrawn,
+            created_at: legacy.created_at,
+            start: legacy.start,
+            last_update: legacy.last_update,
+            memo: legacy.memo,
+            status: legacy.status,
+        }
+    }
 }
 
 /// Explicit lifecycle state of a stream. Prior to this field a client had
@@ -639,7 +684,10 @@ pub enum DataKey {
     AdminRenounced,
     /// The next stream identifier to allocate.
     NextStreamId,
-    /// A donation stream keyed by its numeric identifier.
+    /// Legacy 12-field donation stream keyed by its numeric identifier.
+    ///
+    /// Read only during lazy migration to [`DataKey::StreamV2`]; new writes
+    /// always use the current key.
     Stream(u64),
     /// Whether fund-moving operations are currently paused.
     Paused,
@@ -705,6 +753,11 @@ pub enum DataKey {
     /// Optional maximum committed balance the vault may hold for a token.
     /// Absent means "no cap". See `set_token_cap` and issue #437.
     TokenCap(Address),
+    /// A current-layout donation stream keyed by its numeric identifier.
+    ///
+    /// Existing entries written under the legacy [`DataKey::Stream`] key are
+    /// lazily migrated here on first access.
+    StreamV2(u64),
 }
 
 #[contracterror]
@@ -913,7 +966,7 @@ fn extend_instance_ttl(env: &Env) {
 /// its donor and NGO between activity.
 fn extend_stream_ttl(env: &Env, stream_id: u64) {
     env.storage().persistent().extend_ttl(
-        &DataKey::Stream(stream_id),
+        &DataKey::StreamV2(stream_id),
         STREAM_LIFETIME_THRESHOLD,
         STREAM_BUMP_AMOUNT,
     );
@@ -932,31 +985,36 @@ fn extend_cancelled_stream_ttl(env: &Env, stream_id: u64, grace_ledgers: u32) ->
         .ok_or(Error::ArithmeticOverflow)?;
     env.storage()
         .persistent()
-        .extend_ttl(&DataKey::Stream(stream_id), bump_amount, bump_amount);
+        .extend_ttl(&DataKey::StreamV2(stream_id), bump_amount, bump_amount);
     Ok(())
 }
 
 /// Loads a stream from persistent storage, bumping its TTL on access so an
 /// actively used stream cannot be archived out from under its donor or NGO.
 fn load_stream(env: &Env, stream_id: u64) -> Result<Stream, Error> {
-    let stream: Stream = env
-        .storage()
-        .persistent()
-        .get(&DataKey::Stream(stream_id))
-        .ok_or(Error::StreamNotFound)?;
-    extend_stream_ttl(env, stream_id);
-    Ok(stream)
+    try_load_stream(env, stream_id).ok_or(Error::StreamNotFound)
 }
 
 /// Like [`load_stream`] for read paths where a missing id is a normal result
 /// (batch lookups and index scans): returns `None` but still bumps the TTL of
-/// every entry that exists.
+/// every entry that exists. Legacy streams stored under `DataKey::Stream`
+/// are converted and written to `DataKey::StreamV2` on first access.
 fn try_load_stream(env: &Env, stream_id: u64) -> Option<Stream> {
-    let stream: Stream = env
+    if let Some(stream) = env
+        .storage()
+        .persistent()
+        .get::<_, Stream>(&DataKey::StreamV2(stream_id))
+    {
+        extend_stream_ttl(env, stream_id);
+        return Some(stream);
+    }
+
+    let legacy: LegacyStream = env
         .storage()
         .persistent()
         .get(&DataKey::Stream(stream_id))?;
-    extend_stream_ttl(env, stream_id);
+    let stream = Stream::from(legacy);
+    save_stream(env, stream_id, &stream);
     Some(stream)
 }
 
@@ -965,7 +1023,7 @@ fn try_load_stream(env: &Env, stream_id: u64) -> Option<Stream> {
 fn save_stream(env: &Env, stream_id: u64, stream: &Stream) {
     env.storage()
         .persistent()
-        .set(&DataKey::Stream(stream_id), stream);
+        .set(&DataKey::StreamV2(stream_id), stream);
     extend_stream_ttl(env, stream_id);
 }
 
@@ -1533,7 +1591,6 @@ fn cancel_stream_inner(
     // Update state before the external token transfer
     stream.balance = 0;
     stream.rate = 0;
-    stream.cancelled = true;
     stream.last_update = now;
     stream.status = StreamStatus::Cancelled;
     save_stream(env, stream_id, &stream);
@@ -1674,7 +1731,6 @@ fn create_stream_inner(
         last_update: now,
         memo: memo.clone(),
         status: StreamStatus::Active,
-        cancelled: false,
     };
 
     // Load any legacy totals before adding the stream to storage.
@@ -2050,12 +2106,12 @@ impl DonationVault {
     /// let stream = client.get_stream(&stream_id);
     /// assert_eq!(stream.balance, 1_000);
     /// assert_eq!(stream.rate, 10);
-    /// assert!(!stream.cancelled);
+    /// assert!(!stream.is_cancelled());
     ///
-    /// // Once cancelled, `cancelled` stays true even though a drained
+    /// // Once cancelled, `status` stays Cancelled even though a drained
     /// // (fully withdrawn) stream would also show `rate == 0 && balance == 0`.
     /// client.cancel_stream(&stream_id);
-    /// assert!(client.get_stream(&stream_id).cancelled);
+    /// assert!(client.get_stream(&stream_id).is_cancelled());
     /// ```
     pub fn get_stream(env: Env, stream_id: u64) -> Result<Stream, Error> {
         load_stream(&env, stream_id)
@@ -2111,7 +2167,7 @@ impl DonationVault {
     /// Lists every stream id belonging to `donor`, in creation order.
     ///
     /// Cancelled streams are still included because their records are kept
-    /// (callers can inspect `status`/`cancelled`). This is a read-only view.
+    /// (callers can inspect `status`). This is a read-only view.
     pub fn streams_by_donor(env: Env, donor: Address) -> Vec<u64> {
         let total: u64 = env
             .storage()
@@ -3718,7 +3774,7 @@ create_stream_inner(
         let mut stream = load_stream(&env, stream_id)?;
 
         stream.donor.require_auth();
-        if stream.cancelled {
+        if stream.is_cancelled() {
             return Err(Error::StreamCancelled);
         }
         if stream.status == StreamStatus::Paused {
@@ -3781,7 +3837,7 @@ create_stream_inner(
 
         stream.donor.require_auth();
 
-        if stream.cancelled {
+        if stream.is_cancelled() {
             return Err(Error::StreamCancelled);
         }
 
@@ -3812,7 +3868,7 @@ create_stream_inner(
         let mut stream = load_stream(&env, stream_id)?;
 
         stream.donor.require_auth();
-        if stream.cancelled {
+        if stream.is_cancelled() {
             return Err(Error::StreamCancelled);
         }
         if stream.status != StreamStatus::Paused {
@@ -4303,7 +4359,7 @@ create_stream_inner(
     /// let refund = client.cancel_stream(&stream_id);
     /// assert_eq!(refund, 800);
     /// assert_eq!(client.get_stream(&stream_id).balance, 0);
-    /// assert!(client.get_stream(&stream_id).cancelled);
+    /// assert!(client.get_stream(&stream_id).is_cancelled());
     /// ```
     pub fn cancel_stream(env: Env, stream_id: u64) -> Result<i128, Error> {
         let stream = load_stream(&env, stream_id)?;
@@ -4311,7 +4367,7 @@ create_stream_inner(
         stream.donor.require_auth();
 
         // Return early if the stream is already cancelled to avoid rewriting storage
-        if stream.cancelled {
+        if stream.is_cancelled() {
             return Err(Error::StreamCancelled);
         }
 
@@ -4410,7 +4466,7 @@ create_stream_inner(
                 Some(_) => {}
             }
 
-            if stream.cancelled {
+            if stream.is_cancelled() {
                 return Err(Error::StreamCancelled);
             }
 
@@ -4490,7 +4546,7 @@ create_stream_inner(
     /// let refund = client.rescue_stream(&stream_id);
     /// assert_eq!(refund, 1_000);
     /// assert_eq!(client.get_stream(&stream_id).balance, 0);
-    /// assert!(client.get_stream(&stream_id).cancelled);
+    /// assert!(client.get_stream(&stream_id).is_cancelled());
     /// ```
     pub fn rescue_stream(env: Env, stream_id: u64) -> Result<i128, Error> {
         require_admin(&env)?;
@@ -4506,7 +4562,7 @@ create_stream_inner(
 
         let mut stream = load_stream(&env, stream_id)?;
 
-        if stream.cancelled {
+        if stream.is_cancelled() {
             return Err(Error::StreamCancelled);
         }
 
@@ -4523,7 +4579,6 @@ create_stream_inner(
         let now = env.ledger().timestamp();
         stream.balance = 0;
         stream.rate = 0;
-        stream.cancelled = true;
         stream.last_update = now;
         stream.status = StreamStatus::Cancelled;
         save_stream(&env, stream_id, &stream);
@@ -4592,7 +4647,7 @@ create_stream_inner(
 
         stream.donor.require_auth();
 
-        if stream.cancelled {
+        if stream.is_cancelled() {
             return Err(Error::StreamCancelled);
         }
 
@@ -4676,7 +4731,7 @@ create_stream_inner(
 
         let mut stream = load_stream(&env, stream_id)?;
         stream.donor.require_auth();
-        if stream.cancelled {
+        if stream.is_cancelled() {
             return Err(Error::StreamCancelled);
         }
         if stream.status == StreamStatus::Paused {
@@ -4773,7 +4828,7 @@ create_stream_inner(
         stream.donor.require_auth();
         let old_rate = stream.rate;
 
-        if stream.cancelled {
+        if stream.is_cancelled() {
             return Err(Error::StreamCancelled);
         }
 
@@ -4826,7 +4881,7 @@ create_stream_inner(
 
         stream.donor.require_auth();
 
-        if stream.cancelled {
+        if stream.is_cancelled() {
             return Err(Error::StreamCancelled);
         }
 

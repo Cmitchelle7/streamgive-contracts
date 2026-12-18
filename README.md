@@ -146,8 +146,10 @@ requiring admin credentials, both contracts provide permissionless keep-alive en
 points that anyone (donors, NGOs, keeper bots, or indexers) can invoke:
 
 - **`donation-vault::bump_stream_ttl(stream_id)`**: Extends the persistent storage
-  TTL of `DataKey::Stream(stream_id)` back to 90 days. Can be called at any time,
-  requires no authorization, and remains accessible even while the vault is paused.
+  TTL of `DataKey::StreamV2(stream_id)` back to 90 days (legacy
+  `DataKey::Stream(stream_id)` entries migrate on first read). Can be called at
+  any time, requires no authorization, and remains accessible even while the
+  vault is paused.
 - **`ngo-registry::bump_ngo_ttl(owner)`**: Refreshes both the registry instance TTL
   (to 30 days) and the NGO's persistent storage TTL (`DataKey::Ngo(owner)`) back
   to 90 days without altering registration status. Requires no authorization.
