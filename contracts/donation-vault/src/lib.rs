@@ -8,12 +8,9 @@
 #![no_std]
 #![allow(missing_docs)]
 use soroban_sdk::{
-use soroban_sdk::{
     contract, contractclient, contracterror, contractevent, contractimpl, contracttype,
     symbol_short, token, Address, Bytes, BytesN, Env, IntoVal, Map, String, Vec,
 };
-};
-use streamgive_types::Ngo;
 
 use common::{
     INSTANCE_BUMP_AMOUNT, INSTANCE_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT,
@@ -385,17 +382,8 @@ pub struct PendingUpgrade {
 mod math;
 
 /// Thin cross-contract interface onto the configured ngo-registry contract.
-/// Uses the locally defined NgoRecord to avoid importing ngo-registry's
-/// contract implementation and causing Wasm entry-point collisions.
-#[contractclient(name = "NgoRegistryClient")]
-#[allow(dead_code)]
-trait NgoRegistryInterface {
-    fn get_ngo(env: Env, owner: Address) -> NgoRecord;
-}
-
-/// Mirrors ngo-registry's `Ngo` record for cross-contract calls.
-/// Declared locally to avoid pulling the registry's contract exports
-/// into this contract's Wasm link unit.
+/// Only the methods `create_stream` needs. See `NgoRecord` for why this
+/// isn't just imported from the `ngo-registry` crate.
 #[contracttype]
 #[derive(Clone, Debug)]
 pub struct NgoRecord {
@@ -413,6 +401,8 @@ pub struct NgoRecord {
     pub categories: u32,
     /// The address an ownership transfer has been offered to, if any.
     pub pending_owner: Option<Address>,
+    /// Optional ISO 3166-1 alpha-2 country code set by the owner.
+    pub country_code: Option<String>,
 }
 
 /// Thin cross-contract interface onto the configured ngo-registry contract.
@@ -435,7 +425,7 @@ trait NgoRegistryInterface {
 // Debug and PartialEq let tests assert_eq! on a try_* callΓÇÖs full
 // Result<Result<Stream, _>, _> rather than unwrapping it by hand first,
 // and compare a whole stream at once instead of field by field.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stream {
     /// The address that opened this stream and may cancel or top it up.
     pub donor: Address,
@@ -583,6 +573,21 @@ pub struct ActiveStreamsPage {
     /// examined (or past the last id collected when `limit` filled the page
     /// first). Iteration is complete once it stops advancing.
     pub next: u32,
+}
+
+/// Batch and page caps enforced by the vault's batch entry points, returned
+/// by `batch_limits`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BatchLimits {
+    /// Maximum number of stream ids accepted by `get_streams`.
+    pub max_batch_get_streams: u32,
+    /// Maximum number of streams settled in one `withdraw_batch` call.
+    pub max_batch_withdraw_streams: u32,
+    /// Maximum number of streams cancelled in one `cancel_streams` call.
+    pub max_batch_cancel_streams: u32,
+    /// Maximum number of stream ids returned by `streams_by_ngo` in one page.
+    pub max_streams_by_ngo: u32,
 }
 
 /// A read-only estimate of a new stream, returned by `preview_stream`.
@@ -2088,6 +2093,34 @@ impl DonationVault {
             .unwrap_or(0)
     }
 
+    /// Returns how many more streams `donor` may create before reaching the
+    /// current per-donor cap.
+    ///
+    /// This is `max_streams_per_donor() - donor_stream_count(donor)`, clamped
+    /// at zero when the cap has been lowered below streams already created.
+    /// Cancelled streams still count, matching `donor_stream_count` and the
+    /// check in `create_stream`. This is a read-only view requiring no auth.
+    ///
+    /// # Examples
+    ///
+    /// ```rust,no_run
+    /// # use soroban_sdk::{testutils::Address as _, Address, Env};
+    /// # use donation_vault::{DonationVault, DonationVaultClient};
+    /// # let env = Env::default();
+    /// # env.mock_all_auths();
+    /// # let contract_id = env.register(DonationVault, ());
+    /// # let client = DonationVaultClient::new(&env, &contract_id);
+    /// # let admin = Address::generate(&env);
+    /// # client.init(&admin);
+    /// let donor = Address::generate(&env);
+    /// assert_eq!(client.remaining_stream_slots(&donor), 100);
+    /// ```
+    pub fn remaining_stream_slots(env: Env, donor: Address) -> u64 {
+        let cap = Self::max_streams_per_donor(env.clone());
+        let used = Self::donor_stream_count(env, donor);
+        cap.saturating_sub(used)
+    }
+
     /// Returns committed and gross withdrawn funds for the donor and token.
     /// Requires no authorization and does not mutate storage.
     pub fn donor_totals(env: Env, donor: Address, token: Address) -> Result<DonorTotals, Error> {
@@ -2896,6 +2929,62 @@ impl DonationVault {
         effective_fee_bps(&env, &token)
     }
 
+    /// Reports whether `token` has a per-token fee override configured.
+    ///
+    /// Returns `true` when `set_token_fee_bps` has been called for `token`
+    /// and `clear_token_fee_bps` has not removed it yet, including when the
+    /// override is zero. Returns `false` when `token_fee_bps` is falling back
+    /// to the global default.
+    ///
+    /// # Examples
+    ///
+    /// ```rust,no_run
+    /// # use soroban_sdk::{testutils::Address as _, Address, Env};
+    /// # use donation_vault::{DonationVault, DonationVaultClient};
+    /// # let env = Env::default();
+    /// # env.mock_all_auths();
+    /// # let contract_id = env.register(DonationVault, ());
+    /// # let client = DonationVaultClient::new(&env, &contract_id);
+    /// # let admin = Address::generate(&env);
+    /// # client.init(&admin);
+    /// let token = Address::generate(&env);
+    /// assert!(!client.has_token_fee_override(&token));
+    /// ```
+    pub fn has_token_fee_override(env: Env, token: Address) -> bool {
+        env.storage().persistent().has(&DataKey::TokenFeeBps(token))
+    }
+
+    /// Returns the batch and page caps enforced by the vault.
+    ///
+    /// Exposes the limits that batch and paginated entry points apply so
+    /// clients do not have to hard-code them:
+    ///
+    /// - `max_batch_get_streams`: `MAX_BATCH_GET_STREAMS` (`get_streams`)
+    /// - `max_batch_withdraw_streams`: `MAX_BATCH_WITHDRAW_STREAMS` (`withdraw_batch`)
+    /// - `max_batch_cancel_streams`: `MAX_BATCH_CANCEL_STREAMS` (`cancel_streams`)
+    /// - `max_streams_by_ngo`: `MAX_STREAMS_BY_NGO` (`streams_by_ngo` and `active_streams_by_ngo`)
+    ///
+    /// # Examples
+    ///
+    /// ```rust,no_run
+    /// # use soroban_sdk::{testutils::Address as _, Address, Env};
+    /// # use donation_vault::{DonationVault, DonationVaultClient};
+    /// # let env = Env::default();
+    /// # env.mock_all_auths();
+    /// # let contract_id = env.register(DonationVault, ());
+    /// # let client = DonationVaultClient::new(&env, &contract_id);
+    /// let limits = client.batch_limits();
+    /// assert_eq!(limits.max_batch_withdraw_streams, 20);
+    /// ```
+    pub fn batch_limits(_env: Env) -> BatchLimits {
+        BatchLimits {
+            max_batch_get_streams: MAX_BATCH_GET_STREAMS,
+            max_batch_withdraw_streams: MAX_BATCH_WITHDRAW_STREAMS,
+            max_batch_cancel_streams: MAX_BATCH_CANCEL_STREAMS,
+            max_streams_by_ngo: MAX_STREAMS_BY_NGO,
+        }
+    }
+
     /// Returns the configured token allowlist for frontend token pickers.
     /// Until an allowlist is configured, this returns an empty vector.
     pub fn allowed_tokens(env: Env) -> Vec<Address> {
@@ -3463,18 +3552,9 @@ impl DonationVault {
         deposit: i128,
         rate: i128,
     ) -> Result<u64, Error> {
-let memo = Bytes::new(&env);
+        let memo = Bytes::new(&env);
 
-create_stream_inner(
-    env,
-    donor,
-    ngo,
-    token,
-    deposit,
-    rate,
-    None,
-    memo,
-)
+        create_stream_inner(env, donor, ngo, token, deposit, rate, None, memo)
     }
 
     /// Creates a stream with a cliff: it stays idle until `start`, so nothing
@@ -3533,18 +3613,9 @@ create_stream_inner(
         rate: i128,
         start: u64,
     ) -> Result<u64, Error> {
-let memo = Bytes::new(&env);
+        let memo = Bytes::new(&env);
 
-create_stream_inner(
-    env,
-    donor,
-    ngo,
-    token,
-    deposit,
-    rate,
-    Some(start),
-    memo,
-)
+        create_stream_inner(env, donor, ngo, token, deposit, rate, Some(start), memo)
     }
 
     /// Creates a stream that begins accruing immediately, tagged with an
@@ -4572,11 +4643,8 @@ create_stream_inner(
             .balance
             .checked_sub(amount)
             .ok_or(Error::ArithmeticOverflow)?;
-        if depletes_before_min_duration(
-            remaining_balance,
-            stream.rate,
-            min_duration_seconds(&env),
-        ) {
+        if depletes_before_min_duration(remaining_balance, stream.rate, min_duration_seconds(&env))
+        {
             return Err(Error::StreamTooShort);
         }
 

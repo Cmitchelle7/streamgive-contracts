@@ -25,6 +25,7 @@ abort the invocation.
 | `get_streams` | `ids: Vec<u64>` / `Result<Vec<Option<Stream>>, Error>` | none | `BatchLimitExceeded` | — |
 | `streams_by_donor` | `donor: Address` / `Vec<u64>` | none | — | — |
 | `donor_stream_count` | `donor: Address` / `u64` | none | — | — |
+| `remaining_stream_slots` | `donor: Address` / `u64` | none | — | — |
 | `donor_totals` | `donor: Address, token: Address` / `Result<DonorTotals, Error>` (committed, gross withdrawn) | none | `ArithmeticOverflow` | — |
 | `streams_by_ngo` | `ngo: Address, start: u32, limit: u32` / `Vec<u64>` | none | — | — |
 | `active_streams_by_ngo` | `ngo: Address, start: u32, limit: u32` / `ActiveStreamsPage` | none | — | — |
@@ -47,6 +48,8 @@ abort the invocation.
 | `set_token_fee_bps` | `token: Address, fee_bps: u32` / `Result<(), Error>` | admin | `FeeTooHigh`, `AdminRenounced` | `tokfeeset` |
 | `clear_token_fee_bps` | `token: Address` / `Result<(), Error>` | admin | `AdminRenounced` | `tokfeeclr` |
 | `token_fee_bps` | `token: Address` / `u32` | none | — | — |
+| `has_token_fee_override` | `token: Address` / `bool` | none | — | — |
+| `batch_limits` | none / `BatchLimits` (max batch get, withdraw, cancel and page sizes) | none | — | — |
 | `allowed_tokens` | none / `Vec<Address>` | none | — | — |
 | `set_min_deposit` | `min_deposit: i128` / `Result<(), Error>` | admin | `InvalidAmount`, `AdminRenounced` | `mindep` |
 | `min_deposit` | none / `i128` | none | — | — |
@@ -114,6 +117,7 @@ returns `NotRegistered`; boolean/list views return empty/false for absent data.
 | `registrations_paused` | none / `bool` | none | — | — |
 | `register` | `owner: Address, name: String` / `Result<(), Error>` | owner | `AlreadyRegistered`, `InvalidName`, `NameTooLong`, `RegistrationsPaused` | `register` |
 | `total_ngos` | none / `u32` | none | — | — |
+| `max_name_len` | none / `u32` | none | — | — |
 | `unregister` | `owner: Address` / `Result<(), Error>` | owner | `NotRegistered`, `AlreadyVerified` | `unregist` |
 | `remove_ngo` | `ngo_owner: Address` / `Result<(), Error>` | admin | `NotRegistered`, `AlreadyVerified` | `removed` |
 | `reject_ngo` | `ngo_owner: Address, reason_code: u32` / `Result<(), Error>` | approver | `NotRegistered`, `AlreadyVerified`, `NotApprover` | `rejected` |

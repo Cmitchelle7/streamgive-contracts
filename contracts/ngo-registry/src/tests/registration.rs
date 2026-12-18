@@ -14,6 +14,13 @@ use soroban_sdk::{symbol_short, vec, IntoVal, Symbol, Val, Vec};
 // ── register and unregister ───────────────────────────────────────────────────
 
 #[test]
+fn max_name_len_is_exposed_on_chain() {
+    let (_env, client, _admin) = setup();
+    assert_eq!(client.max_name_len(), MAX_NGO_NAME_LEN);
+    assert_eq!(client.max_name_len(), 200);
+}
+
+#[test]
 fn register_ngo_stores_unverified_entry() {
     let (env, client, _admin) = setup();
     let owner = Address::generate(&env);
@@ -437,6 +444,7 @@ fn update_name_changes_name_before_approval() {
             verified_until: None,
             categories: 0,
             pending_owner: None,
+            country_code: None,
         }
     );
 }
@@ -496,6 +504,7 @@ fn update_name_after_revocation_succeeds() {
             verified_until: None,
             categories: 0,
             pending_owner: None,
+            country_code: None,
         }
     );
 }
@@ -1129,6 +1138,7 @@ fn get_ngo_includes_metadata_uri() {
             verified_until: None,
             categories: 0,
             pending_owner: None,
+            country_code: None,
         }
     );
 }
@@ -1342,6 +1352,7 @@ fn get_ngo_includes_categories() {
             verified_until: None,
             categories: mask,
             pending_owner: None,
+            country_code: None,
         }
     );
 }
@@ -1520,6 +1531,7 @@ fn ngo_owner_transfer_preserves_all_ngo_metadata() {
         Ngo {
             owner: new_owner,
             pending_owner: None,
+            country_code: None,
             ..ngo_before
         }
     );

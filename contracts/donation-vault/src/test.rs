@@ -48,8 +48,8 @@ fn assert_last_event<T: IntoVal<Env, Val>, D: IntoVal<Env, Val>>(env: &Env, topi
 /// last one (issue #344).
 fn count_events_with_topic(env: &Env, topic0: Symbol) -> u32 {
     let all = env.events().all();
-let topic0: Val = topic0.into_val(env);
-let expected = ScVal::try_from_val(env, &topic0).unwrap();
+    let topic0: Val = topic0.into_val(env);
+    let expected = ScVal::try_from_val(env, &topic0).unwrap();
     all.events()
         .iter()
         .filter(|event| {
@@ -1418,6 +1418,52 @@ fn set_fee_bps_emits_feeset_event() {
 fn max_fee_bps_is_exposed_on_chain() {
     let s = setup();
     assert_eq!(s.client.max_fee_bps(), 1_000);
+}
+
+#[test]
+fn batch_limits_are_exposed_on_chain() {
+    let s = setup();
+    let limits = s.client.batch_limits();
+    assert_eq!(limits.max_batch_get_streams, MAX_BATCH_GET_STREAMS);
+    assert_eq!(
+        limits.max_batch_withdraw_streams,
+        MAX_BATCH_WITHDRAW_STREAMS
+    );
+    assert_eq!(limits.max_batch_cancel_streams, MAX_BATCH_CANCEL_STREAMS);
+    assert_eq!(limits.max_streams_by_ngo, MAX_STREAMS_BY_NGO);
+    assert_eq!(limits.max_batch_get_streams, 40);
+    assert_eq!(limits.max_batch_withdraw_streams, 20);
+    assert_eq!(limits.max_batch_cancel_streams, 20);
+    assert_eq!(limits.max_streams_by_ngo, 100);
+}
+
+#[test]
+fn has_token_fee_override_tracks_set_and_clear() {
+    let s = setup();
+    let treasury = Address::generate(&s.env);
+    s.client.set_treasury(&treasury);
+    s.client.set_fee_bps(&500);
+
+    // No override yet, even though the effective fee is non-zero.
+    assert!(!s.client.has_token_fee_override(&s.token.address));
+    assert_eq!(s.client.token_fee_bps(&s.token.address), 500);
+
+    s.client.set_token_fee_bps(&s.token.address, &100);
+    assert!(s.client.has_token_fee_override(&s.token.address));
+    assert_eq!(s.client.token_fee_bps(&s.token.address), 100);
+
+    // The flag is per token.
+    let other_token = Address::generate(&s.env);
+    assert!(!s.client.has_token_fee_override(&other_token));
+
+    // An explicit zero override still counts as an override.
+    let zero_token = Address::generate(&s.env);
+    s.client.set_token_fee_bps(&zero_token, &0);
+    assert!(s.client.has_token_fee_override(&zero_token));
+
+    s.client.clear_token_fee_bps(&s.token.address);
+    assert!(!s.client.has_token_fee_override(&s.token.address));
+    assert_eq!(s.client.token_fee_bps(&s.token.address), 500);
 }
 
 #[test]
@@ -3194,6 +3240,61 @@ fn admin_functions_before_init_return_not_initialized() {
 fn max_streams_per_donor_defaults_to_100() {
     let s = setup();
     assert_eq!(s.client.max_streams_per_donor(), 100);
+}
+
+#[test]
+fn remaining_stream_slots_tracks_cap_and_creation() {
+    let s = setup();
+    s.token_admin.mint(&s.donor, &10_000);
+
+    assert_eq!(s.client.remaining_stream_slots(&s.donor), 100);
+
+    s.client.set_max_streams_per_donor(&3);
+    assert_eq!(s.client.remaining_stream_slots(&s.donor), 3);
+
+    for expected_remaining in [2, 1, 0] {
+        s.client
+            .create_stream(&s.donor, &s.ngo, &s.token.address, &1_000, &10);
+        assert_eq!(
+            s.client.remaining_stream_slots(&s.donor),
+            expected_remaining
+        );
+    }
+
+    // Cancelling does not free a slot: cancelled streams still count.
+    s.client.cancel_stream(&0);
+    assert_eq!(s.client.donor_stream_count(&s.donor), 3);
+    assert_eq!(s.client.remaining_stream_slots(&s.donor), 0);
+
+    let result = s
+        .client
+        .try_create_stream(&s.donor, &s.ngo, &s.token.address, &1_000, &10);
+    assert_eq!(result, Err(Ok(Error::StreamLimitExceeded)));
+
+    // Another donor starts with the full cap available.
+    let other_donor = Address::generate(&s.env);
+    assert_eq!(s.client.remaining_stream_slots(&other_donor), 3);
+}
+
+#[test]
+fn remaining_stream_slots_never_goes_below_zero() {
+    let s = setup();
+    s.token_admin.mint(&s.donor, &10_000);
+    s.client.set_max_streams_per_donor(&5);
+
+    for _ in 0..3 {
+        s.client
+            .create_stream(&s.donor, &s.ngo, &s.token.address, &1_000, &10);
+    }
+    assert_eq!(s.client.remaining_stream_slots(&s.donor), 2);
+
+    // Lowering the cap below the donor's current count clamps at zero.
+    s.client.set_max_streams_per_donor(&1);
+    assert_eq!(s.client.remaining_stream_slots(&s.donor), 0);
+
+    // Raising it again restores the arithmetic cap minus count.
+    s.client.set_max_streams_per_donor(&4);
+    assert_eq!(s.client.remaining_stream_slots(&s.donor), 1);
 }
 
 #[test]
@@ -6975,7 +7076,6 @@ fn withdraw_batch_at_max_size_stays_within_resource_budget() {
     // 2. Network protocol changes have room to adjust limits
     // 3. Contract upgrades with minor logic additions stay safe
     s.env.cost_estimate().budget().reset_unlimited();
-    s.env.budget().reset_unlimited();
 
     // Execute the batch withdrawal with enforced budget
     let amounts = s.client.withdraw_batch(&stream_ids);
@@ -6989,8 +7089,6 @@ fn withdraw_batch_at_max_size_stays_within_resource_budget() {
     // Check resource usage
     let cpu_insns = s.env.cost_estimate().budget().cpu_instruction_cost();
     let mem_bytes = s.env.cost_estimate().budget().memory_bytes_cost();
-    let cpu_insns = s.env.budget().cpu_instruction_cost();
-    let mem_bytes = s.env.budget().memory_bytes_cost();
 
     // Document current usage for future reference
     // and MAX_BATCH_WITHDRAW_STREAMS may need to be reduced, or the implementation
@@ -7015,12 +7113,6 @@ fn withdraw_batch_at_max_size_stays_within_resource_budget() {
          This may cause on-chain failures. Consider optimizing or reducing MAX_BATCH_WITHDRAW_STREAMS.",
         mem_bytes,
         MAX_MEMORY_BYTES
-    );
-
-    // Log actual usage for visibility in test output
-    println!(
-        "withdraw_batch resource usage for {} streams: CPU={} instructions, Memory={} bytes",
-        MAX_BATCH_WITHDRAW_STREAMS, cpu_insns, mem_bytes
     );
 }
 
@@ -9198,37 +9290,6 @@ fn resume_stream_requires_the_donors_auth() {
     assert_eq!(s.client.get_stream(&stream_id).status, StreamStatus::Active);
 }
 
-// =============================================================================
-// Accrual stops while a stream is paused (issue #450)
-// =============================================================================
-
-/// Moves the ledger clock forward by `secs`.
-fn advance(env: &Env, secs: u64) {
-    env.ledger().with_mut(|l| l.timestamp += secs);
-}
-
-/// A 1_000-token stream at 10/s, so every amount in the pause tests below is
-/// `10 * seconds` and easy to check by eye.
-fn paused_test_stream(s: &Setup) -> u64 {
-    s.token_admin.mint(&s.donor, &1_000);
-    s.client
-        .create_stream(&s.donor, &s.ngo, &s.token.address, &1_000, &10)
-    // Pause before the cliff: settle accrues nothing (stream hasn't started).
-    assert_eq!(s.client.pause_stream(&stream_id), 0);
-    assert_eq!(s.client.get_stream(&stream_id).status, StreamStatus::Paused);
-
-    // Resume the paused stream.
-    s.client.resume_stream(&stream_id);
-
-    // The start (cliff) must be preserved; last_update moves to now (1_000).
-    let stream = s.client.get_stream(&stream_id);
-    assert_eq!(stream.status, StreamStatus::Active);
-    assert_eq!(stream.start, start);
-    assert_eq!(stream.last_update, 1_000);
-    // No time has passed since the stream started, so nothing is payable yet.
-    assert_eq!(s.client.pending_accrual(&stream_id), 0);
-}
-
 #[test]
 fn payable_amount_before_during_and_after_a_pause() {
     let s = setup();
@@ -9343,12 +9404,15 @@ fn repeated_pauses_pay_only_for_the_active_seconds() {
 fn a_cliff_stream_paused_before_its_start_accrues_from_the_resume_time() {
     let s = setup();
     s.token_admin.mint(&s.donor, &1_000);
-    let start = s.env.ledger().timestamp() + 100;
+    s.env.ledger().with_mut(|l| l.timestamp = 1_000);
+    let start = 2_000;
     let stream_id =
         s.client
             .create_stream_with_start(&s.donor, &s.ngo, &s.token.address, &1_000, &10, &start);
 
     // Pause and resume while the cliff is still ahead: nothing is paid out.
+    s.env.ledger().with_mut(|l| l.timestamp = 1_200);
+    assert_eq!(s.client.pause_stream(&stream_id), 0);
     s.env.ledger().with_mut(|l| l.timestamp = 1_400);
     s.client.resume_stream(&stream_id);
 
@@ -9364,114 +9428,20 @@ fn a_cliff_stream_paused_before_its_start_accrues_from_the_resume_time() {
     s.env.ledger().with_mut(|l| l.timestamp = 2_050);
     assert_eq!(s.client.pending_accrual(&stream_id), 500);
 }
-#[test]
-fn fee_plus_net_equals_accrued(
-    rate in 1i128..=1_000_000i128,
-    elapsed in 1u64..=86_400u64,
-    balance in 1_000i128..=1_000_000_000i128,
-    fee_bps in 0u32..=1_000u32,
-) {
-    let s = setup();
-    s.token_admin.mint(&s.donor, &balance);
-
-    let treasury = Address::generate(&s.env);
-    s.client.set_treasury(&treasury);
-    s.client.set_fee_bps(&fee_bps);
-
-    let stream_id = s.client.create_stream(
-        &s.donor,
-        &s.ngo,
-        &s.token.address,
-        &balance,
-        &rate,
-    );
-
-    s.env.ledger().with_mut(|l| l.timestamp += elapsed);
-
-    let accrued = s.client.pending_accrual(&stream_id);
-    let net = s.client.withdraw(&stream_id);
-    let fee_balance = s.token.balance(&treasury);
-
-    prop_assert_eq!(fee_balance + net, accrued);
-    prop_assert!(fee_balance >= 0);
-    prop_assert!(net >= 0);
-    prop_assert!(accrued >= 0);
-    prop_assert!(net <= accrued);
-}
-}
-
-// =============================================================================
-// Tests for accrual after very long elapsed times (Issue 2)
-// =============================================================================
-
-#[test]
-fn resume_stream_requires_the_donors_auth() {
-    let s = setup();
-    let stream_id = resume_fixture(&s);
-    s.env.ledger().with_mut(|l| l.timestamp += 10);
-    s.client.pause_stream(&stream_id);
-
-    // Only an unrelated account authorises the call: the donor's auth is missing.
-    let attacker = Address::generate(&s.env);
-    s.env.mock_auths(&[MockAuth {
-        address: &attacker,
-        invoke: &MockAuthInvoke {
-            contract: &s.client.address,
-            fn_name: "resume_stream",
-            args: (stream_id,).into_val(&s.env),
-            sub_invokes: &[],
-        },
-    }]);
-    assert!(s.client.try_resume_stream(&stream_id).is_err());
-    assert_eq!(s.client.get_stream(&stream_id).status, StreamStatus::Paused);
-
-    // The donor's own auth is accepted, and is the one the contract asks for.
-    s.env.mock_auths(&[MockAuth {
-        address: &s.donor,
-        invoke: &MockAuthInvoke {
-            contract: &s.client.address,
-            fn_name: "resume_stream",
-            args: (stream_id,).into_val(&s.env),
-            sub_invokes: &[],
-        },
-    }]);
-    s.client.resume_stream(&stream_id);
-    assert_eq!(s.env.auths()[0].0, s.donor);
-    assert_eq!(s.client.get_stream(&stream_id).status, StreamStatus::Active);
-    advance(&s.env, 10);
-    assert_eq!(s.client.pause_stream(&stream_id), 0);
-    // Sit paused until well after the cliff would have passed.
-    s.env.ledger().with_mut(|l| l.timestamp = start + 50);
-    assert_eq!(s.client.pending_accrual(&stream_id), 0);
-
-    // The cliff is behind us, so only time after the resume counts.
-    s.client.resume_stream(&stream_id);
-    assert_eq!(s.client.pending_accrual(&stream_id), 0);
-    advance(&s.env, 10);
-    assert_eq!(s.client.pending_accrual(&stream_id), 100);
-    assert_eq!(s.client.withdraw(&stream_id), 100);
-    assert_eq!(s.token.balance(&s.ngo), 100);
-}
-
 #[cfg(test)]
 mod proptest_committed_balance {
     use super::*;
     use proptest::prelude::*;
     use proptest::test_runner::TestCaseResult;
 
-let rate = i128::MAX / 2;
-let stream_id = s
-    .client
-    .create_stream(&s.donor, &s.ngo, &s.token.address, &balance, &rate);
-
-#[derive(Debug, Clone)]
-enum Action {
-    Create { deposit: i128, rate: i128 },
-    TopUp { slot: usize, amount: i128 },
-    Withdraw { slot: usize },
-    Cancel { slot: usize },
-    Transfer { slot: usize },
-}
+    #[derive(Debug, Clone)]
+    enum Action {
+        Create { deposit: i128, rate: i128 },
+        TopUp { slot: usize, amount: i128 },
+        Withdraw { slot: usize },
+        Cancel { slot: usize },
+        Transfer { slot: usize },
+    }
 
     #[derive(Debug, Clone)]
     struct Step {

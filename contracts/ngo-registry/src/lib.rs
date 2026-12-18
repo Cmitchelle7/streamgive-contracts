@@ -251,82 +251,6 @@ pub struct RegistrationsResumedEvent {
     pub data: (),
 }
 
-#[contractevent(topics = ["ownprop"], data_format = "vec")]
-pub struct OwnershipProposedEvent {
-    #[topic]
-    pub current_owner: Address,
-    pub new_owner: Address,
-}
-
-#[contractevent(topics = ["ownaccpt"], data_format = "vec")]
-pub struct OwnershipAcceptedEvent {
-    #[topic]
-    pub old_owner: Address,
-    pub new_owner: Address,
-}
-
-#[contractevent(topics = ["owncancel"], data_format = "single-value")]
-pub struct OwnershipCancelledEvent {
-    #[topic]
-    pub owner: Address,
-    pub data: (),
-}
-
-#[contractevent(topics = ["catset"], data_format = "single-value")]
-pub struct CategoriesSetEvent {
-    #[topic]
-    pub owner: Address,
-    /// The new bitmask value. Each set bit corresponds to one `CATEGORY_*`
-    /// constant; zero means no categories assigned.
-    pub categories: u32,
-}
-
-/// NGO category bitmask constants.
-///
-/// Each constant is a single bit. An NGO's `categories` field is the bitwise
-/// OR of whichever categories apply. Zero means uncategorised.
-///
-/// | Bit | Constant              | Meaning                             |
-/// |-----|-----------------------|-------------------------------------|
-/// | 0   | `CATEGORY_HEALTH`     | Healthcare and medical services     |
-/// | 1   | `CATEGORY_EDUCATION`  | Education and literacy              |
-/// | 2   | `CATEGORY_ENVIRONMENT`| Environment and climate             |
-/// | 3   | `CATEGORY_HUMANITAR`  | Humanitarian aid and disaster relief|
-/// | 4   | `CATEGORY_ANIMALS`    | Animal welfare                      |
-/// | 5   | `CATEGORY_ARTS`       | Arts, culture, and heritage         |
-/// | 6   | `CATEGORY_COMMUNITY`  | Community development               |
-/// | 7   | `CATEGORY_RESEARCH`   | Research and science                |
-///
-/// Bits 8–31 are reserved for future categories and must be zero in any value
-/// passed to `set_categories`; a non-zero reserved bit causes
-/// `Error::InvalidCategories`.
-pub const CATEGORY_HEALTH: u32 = 1 << 0;
-pub const CATEGORY_EDUCATION: u32 = 1 << 1;
-pub const CATEGORY_ENVIRONMENT: u32 = 1 << 2;
-pub const CATEGORY_HUMANITAR: u32 = 1 << 3;
-pub const CATEGORY_ANIMALS: u32 = 1 << 4;
-pub const CATEGORY_ARTS: u32 = 1 << 5;
-pub const CATEGORY_COMMUNITY: u32 = 1 << 6;
-pub const CATEGORY_RESEARCH: u32 = 1 << 7;
-
-/// The union of every defined category bit. Any bit set in a caller-supplied
-/// value that is *not* in this mask is a reserved bit and causes
-/// `Error::InvalidCategories`.
-pub const VALID_CATEGORY_MASK: u32 = CATEGORY_HEALTH
-    | CATEGORY_EDUCATION
-    | CATEGORY_ENVIRONMENT
-    | CATEGORY_HUMANITAR
-    | CATEGORY_ANIMALS
-    | CATEGORY_ARTS
-    | CATEGORY_COMMUNITY
-    | CATEGORY_RESEARCH;
-
-#[contracttype]
-// Debug and PartialEq let tests assert_eq! on a try_* callâ€™s full
-// Result<Result<Ngo, _>, _> rather than unwrapping it by hand first.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Ngo {
-    /// The address that registered and owns this NGO entry.
 /// Event emitted when an NGO's country code is set or cleared.
 #[contractevent(topics = ["cntrycode"], data_format = "single-value")]
 #[allow(missing_docs)]
@@ -426,9 +350,6 @@ pub enum DataKey {
     /// `true` while `pause_registrations` is in effect; absent or `false`
     /// means registrations are open. See `pause_registrations` / `resume_registrations`.
     RegistrationsPaused,
-    /// Seconds that must elapse between `propose_upgrade` and
-    /// `execute_upgrade`. Zero (or absent) means the timelock is disabled and
-    /// the immediate `upgrade` entry point is allowed.
     /// Reverse index from a canonical NGO name to its owning address, used to
     /// enforce name uniqueness across registrations and renames.
     NameOwner(Bytes),
@@ -438,11 +359,9 @@ pub enum DataKey {
     /// The upgrade recorded by `propose_upgrade` and not yet executed or
     /// cancelled. Absent means no upgrade is pending.
     PendingUpgrade,
-    /// Reverse index from a canonical name (ASCII-lowercased, whitespace-trimmed)
-    /// to the owner address that holds it. Set on `register`/`update_name`,
-    /// name uniqueness across registrations.
-    NameOwner(Bytes),
 }
+
+#[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 #[repr(u32)]
 pub enum Error {
@@ -502,17 +421,6 @@ pub enum Error {
     /// The supplied name (after trimming whitespace and folding to lowercase)
     /// is already in use by another registered NGO.
     NameTaken = 21,
-    /// The supplied canonical name is already held by another NGO.
-    NameTaken = 17,
-    /// `set_categories` was given a value with one or more reserved bits set.
-    InvalidCategories = 18,
-    /// `execute_upgrade` or `cancel_upgrade` was called with no upgrade proposed.
-    NoPendingUpgrade = 19,
-    /// `execute_upgrade` was called before the proposed upgrade's timelock elapsed.
-    UpgradeDelayNotElapsed = 20,
-    /// The immediate `upgrade` entry point was called while a non-zero
-    /// `upgrade_delay` is configured.
-    UpgradeTimelockEnabled = 21,
     /// The supplied country code is not a valid ISO 3166-1 alpha-2 code
     /// (must be exactly two ASCII uppercase letters, e.g. "NG").
     InvalidCountryCode = 22,
@@ -971,7 +879,7 @@ fn delete_ngo_entry(env: &Env, owner: &Address) -> Result<(), Error> {
         .unwrap_or(0);
     let new_ngo_count = count.checked_sub(1).ok_or(Error::ArithmeticOverflow)?;
 
-    // Keep `verified_count` and the name indexes in step with the entry
+    // Keep `verified_count` and the name index in step with the entry
     // being removed, capturing the name so the uniqueness claim can be freed
     // below.
     let mut maybe_name: Option<String> = None;
@@ -980,9 +888,6 @@ fn delete_ngo_entry(env: &Env, owner: &Address) -> Result<(), Error> {
         .persistent()
         .get::<_, Ngo>(&DataKey::Ngo(owner.clone()))
     {
-    // Keep `verified_count` and the name index in step with the entry being
-    // removed.
-    if let Some(ngo) = try_load_ngo(env, owner) {
         unindex_name(env, &ngo.name, owner);
         if ngo.verified {
             let verified = get_verified_count(env);
@@ -991,18 +896,6 @@ fn delete_ngo_entry(env: &Env, owner: &Address) -> Result<(), Error> {
         }
         maybe_name = Some(ngo.name);
     }
-    // Keep `verified_count` in step with the entry being removed, and
-    // capture the name before we delete the entry so we can free it below.
-    let maybe_name: Option<String> = try_load_ngo(env, owner).map(|ngo| {
-        if ngo.verified {
-            let verified = get_verified_count(env);
-            // Saturating sub rather than propagating an error here:
-            // underflow means the counter was already inconsistent,
-            // and removing the entry is still the right thing to do.
-            set_verified_count(env, verified.saturating_sub(1));
-        }
-        ngo.name
-    });
 
     env.storage()
         .persistent()
@@ -1461,6 +1354,27 @@ impl NgoRegistry {
         RegisterEvent { owner, name }.publish(&env);
 
         Ok(())
+    }
+
+    /// Returns the maximum accepted NGO name length, in bytes.
+    ///
+    /// Callers and forms can read this instead of hard-coding `200`. Names
+    /// longer than this are rejected by `register` and `update_name` with
+    /// `Error::NameTooLong`.
+    ///
+    /// # Examples
+    ///
+    /// ```rust,no_run
+    /// # use soroban_sdk::{testutils::Address as _, Address, Env};
+    /// # use ngo_registry::{NgoRegistry, NgoRegistryClient};
+    /// # let env = Env::default();
+    /// # env.mock_all_auths();
+    /// # let contract_id = env.register(NgoRegistry, ());
+    /// # let client = NgoRegistryClient::new(&env, &contract_id);
+    /// assert_eq!(client.max_name_len(), 200);
+    /// ```
+    pub fn max_name_len(_env: Env) -> u32 {
+        MAX_NGO_NAME_LEN
     }
 
     /// Deprecated alias of `ngo_count`.

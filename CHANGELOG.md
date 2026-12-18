@@ -47,6 +47,17 @@ This project does not yet follow a formal versioning scheme — each contract's
 
 ### Added
 
+- `donation-vault`: read-only `has_token_fee_override(token)` view reporting
+  whether a token's fee comes from a per-token override rather than the global
+  default, including explicit zero overrides (#603).
+- `donation-vault`: read-only `remaining_stream_slots(donor)` view returning
+  the per-donor cap minus the donor's stream count, clamped at zero (#604).
+- `donation-vault`: read-only `batch_limits()` view returning the
+  `BatchLimits` struct with `MAX_BATCH_GET_STREAMS`,
+  `MAX_BATCH_WITHDRAW_STREAMS`, `MAX_BATCH_CANCEL_STREAMS` and
+  `MAX_STREAMS_BY_NGO` (#605).
+- `ngo-registry`: read-only `max_name_len()` view returning
+  `MAX_NGO_NAME_LEN` (200 bytes) (#606).
 - `donation-vault`: read-only `preview_stream` view returning the estimated
   stream duration, the effective fee, and the first validation error before a
   stream is created. Shares its token/amount and configured-limit checks with
