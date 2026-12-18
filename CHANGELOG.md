@@ -63,6 +63,19 @@ This project does not yet follow a formal versioning scheme — each contract's
   `create_stream`, so the preview cannot drift (#438).
 - `ngo-registry`: `VerificationStatus` enum and `verification_status(owner)` view that distinguishes Unknown/Pending/Verified/Expired/Revoked. Closes #448.
 - `ngo-registry`: optional ISO 3166-1 alpha-2 `country_code` field on `Ngo`, settable by the owner via `set_country_code(owner, code)`. Validates that the code is exactly two ASCII uppercase letters; `None` clears it. Returned by `get_ngo`. Emits `cntrycode` event. Adds `Error::InvalidCountryCode` (code 22). Closes #445.
+- `ngo-registry`: category tags via `set_categories(owner, categories)` and the
+  read-only `categories(owner)` view, using a `u32` bit mask of `CATEGORY_*`
+  flags (reserved bits are rejected and only unverified entries can change
+  them), and two-step owner transfer via `propose_owner_transfer`,
+  `accept_owner_transfer`, and `cancel_owner_transfer`. Transfers preserve the
+  NGO's verification, metadata, categories, country code, and name claims.
+- `donation-vault`: donor-gated `reduce_balance(stream_id, amount)` returns
+  unspent balance to the donor while keeping the stream active, settling accrued
+  funds to the NGO first, enforcing the minimum stream duration, and emitting
+  `reduce`.
+- `donation-vault`: donor-gated `set_memo(stream_id, memo)` replaces or clears a
+  stream's memo up to `MAX_MEMO_BYTES` (32 bytes), rejects cancelled streams,
+  and emits `memoset` with the old and new memo.
 
 ### Added
 
