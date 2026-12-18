@@ -8,12 +8,9 @@
 #![no_std]
 #![allow(missing_docs)]
 use soroban_sdk::{
-use soroban_sdk::{
     contract, contractclient, contracterror, contractevent, contractimpl, contracttype,
     symbol_short, token, Address, Bytes, BytesN, Env, IntoVal, Map, String, Vec,
 };
-};
-use streamgive_types::Ngo;
 
 use common::{
     INSTANCE_BUMP_AMOUNT, INSTANCE_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT,
@@ -402,15 +399,6 @@ pub struct PendingUpgrade {
 
 mod math;
 
-/// Thin cross-contract interface onto the configured ngo-registry contract.
-/// Uses the locally defined NgoRecord to avoid importing ngo-registry's
-/// contract implementation and causing Wasm entry-point collisions.
-#[contractclient(name = "NgoRegistryClient")]
-#[allow(dead_code)]
-trait NgoRegistryInterface {
-    fn get_ngo(env: Env, owner: Address) -> NgoRecord;
-}
-
 /// Mirrors ngo-registry's `Ngo` record for cross-contract calls.
 /// Declared locally to avoid pulling the registry's contract exports
 /// into this contract's Wasm link unit.
@@ -431,6 +419,8 @@ pub struct NgoRecord {
     pub categories: u32,
     /// The address an ownership transfer has been offered to, if any.
     pub pending_owner: Option<Address>,
+    /// ISO 3166-1 alpha-2 country code, if set.
+    pub country_code: Option<String>,
 }
 
 /// Thin cross-contract interface onto the configured ngo-registry contract.
@@ -453,7 +443,7 @@ trait NgoRegistryInterface {
 // Debug and PartialEq let tests assert_eq! on a try_* callΓÇÖs full
 // Result<Result<Stream, _>, _> rather than unwrapping it by hand first,
 // and compare a whole stream at once instead of field by field.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Stream {
     /// The address that opened this stream and may cancel or top it up.
     pub donor: Address,
@@ -3634,18 +3624,9 @@ impl DonationVault {
         deposit: i128,
         rate: i128,
     ) -> Result<u64, Error> {
-let memo = Bytes::new(&env);
+        let memo = Bytes::new(&env);
 
-create_stream_inner(
-    env,
-    donor,
-    ngo,
-    token,
-    deposit,
-    rate,
-    None,
-    memo,
-)
+        create_stream_inner(env, donor, ngo, token, deposit, rate, None, memo)
     }
 
     /// Creates a stream with a cliff: it stays idle until `start`, so nothing
@@ -3704,18 +3685,9 @@ create_stream_inner(
         rate: i128,
         start: u64,
     ) -> Result<u64, Error> {
-let memo = Bytes::new(&env);
+        let memo = Bytes::new(&env);
 
-create_stream_inner(
-    env,
-    donor,
-    ngo,
-    token,
-    deposit,
-    rate,
-    Some(start),
-    memo,
-)
+        create_stream_inner(env, donor, ngo, token, deposit, rate, Some(start), memo)
     }
 
     /// Creates a stream that begins accruing immediately, tagged with an
@@ -4747,11 +4719,8 @@ create_stream_inner(
             .balance
             .checked_sub(amount)
             .ok_or(Error::ArithmeticOverflow)?;
-        if depletes_before_min_duration(
-            remaining_balance,
-            stream.rate,
-            min_duration_seconds(&env),
-        ) {
+        if depletes_before_min_duration(remaining_balance, stream.rate, min_duration_seconds(&env))
+        {
             return Err(Error::StreamTooShort);
         }
 
