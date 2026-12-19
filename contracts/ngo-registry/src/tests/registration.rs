@@ -73,6 +73,44 @@ fn get_unregistered_ngo_fails() {
 }
 
 #[test]
+fn is_registered_tracks_entry_lifecycle() {
+    let (env, client, admin) = setup();
+    let owner = Address::generate(&env);
+    let new_owner = Address::generate(&env);
+    let name = name_of(&env, "Lifecycle NGO");
+
+    assert!(!client.is_registered(&owner));
+
+    client.register(&owner, &name);
+    assert!(client.is_registered(&owner));
+    assert!(!client.is_verified(&owner));
+
+    client.approve_ngo(&admin, &owner);
+    assert!(client.is_registered(&owner));
+    assert!(client.is_verified(&owner));
+
+    // Revoking clears verification but keeps the stored entry.
+    client.revoke_ngo(&admin, &owner);
+    assert!(client.is_registered(&owner));
+    assert!(!client.is_verified(&owner));
+
+    client.unregister(&owner);
+    assert!(!client.is_registered(&owner));
+
+    client.register(&owner, &name);
+    assert!(client.is_registered(&owner));
+
+    // Pending transfer leaves the entry with the old owner until accepted.
+    client.propose_owner_transfer(&owner, &new_owner);
+    assert!(client.is_registered(&owner));
+    assert!(!client.is_registered(&new_owner));
+
+    client.accept_owner_transfer(&owner, &new_owner);
+    assert!(!client.is_registered(&owner));
+    assert!(client.is_registered(&new_owner));
+}
+
+#[test]
 fn register_bumps_instance_and_ngo_ttl() {
     let (env, client, _admin) = setup();
     let owner = Address::generate(&env);

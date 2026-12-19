@@ -22,12 +22,14 @@ abort the invocation.
 | `accept_admin` | none / `Result<(), Error>` | pending admin | `NotInitialized`, `NoPendingAdmin` | `acptadmin` |
 | `cancel_admin_proposal` | none / `Result<(), Error>` | admin | `NotInitialized`, `NoPendingAdmin`, `AdminRenounced` | `canceladm` |
 | `get_stream` | `stream_id: u64` / `Result<Stream, Error>` | none | `StreamNotFound` | — |
+| `has_stream` | `stream_id: u64` / `bool` | none | — | — |
 | `get_streams` | `ids: Vec<u64>` / `Result<Vec<Option<Stream>>, Error>` | none | `BatchLimitExceeded` | — |
 | `streams_by_donor` | `donor: Address` / `Vec<u64>` | none | — | — |
 | `donor_stream_count` | `donor: Address` / `u64` | none | — | — |
 | `remaining_stream_slots` | `donor: Address` / `u64` | none | — | — |
 | `donor_totals` | `donor: Address, token: Address` / `Result<DonorTotals, Error>` (committed, gross withdrawn) | none | `ArithmeticOverflow` | — |
 | `streams_by_ngo` | `ngo: Address, start: u32, limit: u32` / `Vec<u64>` | none | — | — |
+| `ngo_stream_count` | `ngo: Address` / `u64` | none | — | — |
 | `active_streams_by_ngo` | `ngo: Address, start: u32, limit: u32` / `ActiveStreamsPage` | none | — | — |
 | `stream_count` | none / `u64` | none | — | — |
 | `pending_accrual` | `stream_id: u64` / `Result<i128, Error>` | none | `StreamNotFound` | — |
@@ -130,6 +132,7 @@ returns `NotRegistered`; boolean/list views return empty/false for absent data.
 | `remove_approver` | `approver: Address` / `Result<(), Error>` | admin | `NotApprover` | `aprem` |
 | `is_approver` | `addr: Address` / `bool` | none | — | — |
 | `list_approvers` | none / `Vec<Address>` | none | — | — |
+| `approver_count` | none / `u64` | none | — | — |
 | `list_ngos` | `start: u32, limit: u32` / `Vec<Address>` | none | — | — |
 | `list_ngos_page` | `start: u32, limit: u32` / `NgoOwnerPage` | none | — | — |
 | `update_name` | `owner: Address, name: String` / `Result<(), Error>` | owner | `NotRegistered`, `AlreadyVerified`, `InvalidName`, `NameTooLong` | `renamed` |

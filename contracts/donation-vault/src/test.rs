@@ -5391,6 +5391,74 @@ fn streams_by_ngo_tracks_create_and_transfer_with_pagination() {
     );
 }
 
+#[test]
+fn has_stream_reports_existing_and_unknown_ids() {
+    let s = setup();
+    s.token_admin.mint(&s.donor, &2_000);
+
+    assert!(!s.client.has_stream(&0));
+    assert!(!s.client.has_stream(&42));
+
+    let first = s
+        .client
+        .create_stream(&s.donor, &s.ngo, &s.token.address, &1_000, &10);
+    let second = s
+        .client
+        .create_stream(&s.donor, &s.ngo, &s.token.address, &1_000, &10);
+
+    assert!(s.client.has_stream(&first));
+    assert!(s.client.has_stream(&second));
+    assert!(!s.client.has_stream(&2));
+
+    // Cancelled streams keep their record, so has_stream stays true.
+    s.client.cancel_stream(&first);
+    assert!(s.client.has_stream(&first));
+}
+
+#[test]
+fn ngo_stream_count_tracks_creates_and_transfers() {
+    let s = setup();
+    s.token_admin.mint(&s.donor, &2_000);
+    let other_ngo = Address::generate(&s.env);
+
+    assert_eq!(s.client.ngo_stream_count(&s.ngo), 0);
+    assert_eq!(s.client.ngo_stream_count(&other_ngo), 0);
+
+    let first = s
+        .client
+        .create_stream(&s.donor, &s.ngo, &s.token.address, &1_000, &10);
+    let second = s
+        .client
+        .create_stream(&s.donor, &s.ngo, &s.token.address, &500, &10);
+    assert_eq!(s.client.ngo_stream_count(&s.ngo), 2);
+    assert_eq!(s.client.ngo_stream_count(&other_ngo), 0);
+
+    s.client.transfer_stream(&first, &other_ngo);
+    assert_eq!(s.client.ngo_stream_count(&s.ngo), 1);
+    assert_eq!(s.client.ngo_stream_count(&other_ngo), 1);
+    assert_eq!(
+        s.client.ngo_stream_count(&s.ngo),
+        u64::from(
+            s.client
+                .streams_by_ngo(&s.ngo, &0, &MAX_STREAMS_BY_NGO)
+                .len()
+        )
+    );
+    assert_eq!(
+        s.client.ngo_stream_count(&other_ngo),
+        u64::from(
+            s.client
+                .streams_by_ngo(&other_ngo, &0, &MAX_STREAMS_BY_NGO)
+                .len()
+        )
+    );
+
+    // Cancelled streams remain indexed and counted.
+    s.client.cancel_stream(&second);
+    assert_eq!(s.client.ngo_stream_count(&s.ngo), 1);
+    assert_eq!(s.client.ngo_stream_count(&other_ngo), 1);
+}
+
 fn create_streams_for_ngo(s: &Setup<'_>, count: u32) -> Vec<u64> {
     s.client.set_max_streams_per_donor(&(count as u64));
     s.token_admin.mint(&s.donor, &(count as i128 * 1_000));

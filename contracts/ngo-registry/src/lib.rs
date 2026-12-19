@@ -1670,6 +1670,33 @@ impl NgoRegistry {
         read_approvers(&env)
     }
 
+    /// Returns how many explicit approvers are currently on the approver list.
+    ///
+    /// Equivalent to the length of `list_approvers` without transferring the
+    /// addresses back to the caller. The admin is not counted unless it was
+    /// also added with `add_approver`. Never errors or panics.
+    ///
+    /// # Examples
+    ///
+    /// ```rust,no_run
+    /// # use soroban_sdk::{testutils::Address as _, Address, Env};
+    /// # use ngo_registry::{NgoRegistry, NgoRegistryArgs, NgoRegistryClient};
+    /// # let env = Env::default();
+    /// # env.mock_all_auths();
+    /// # let admin = Address::generate(&env);
+    /// # let contract_id = env.register(NgoRegistry, NgoRegistryArgs::__constructor(&admin));
+    /// # let client = NgoRegistryClient::new(&env, &contract_id);
+    /// let reviewer = Address::generate(&env);
+    /// assert_eq!(client.approver_count(), 0);
+    /// client.add_approver(&reviewer);
+    /// assert_eq!(client.approver_count(), 1);
+    /// client.remove_approver(&reviewer);
+    /// assert_eq!(client.approver_count(), 0);
+    /// ```
+    pub fn approver_count(env: Env) -> u64 {
+        u64::from(read_approvers(&env).len())
+    }
+
     /// Returns a paginated list of registered NGO owner addresses.
     ///
     /// # Pagination Semantics

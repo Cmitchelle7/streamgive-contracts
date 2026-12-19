@@ -424,7 +424,7 @@ pub struct NgoRecord {
 }
 
 /// Thin cross-contract interface onto the configured ngo-registry contract.
-/// Only the one method `create_stream` needs. See `NgoRecord` for why this
+/// Only the read methods the vault needs. See `NgoRecord` for why this
 /// isn't just imported from the `ngo-registry` crate.
 #[contractclient(name = "NgoRegistryClient")]
 #[allow(dead_code)]
@@ -2122,6 +2122,36 @@ impl DonationVault {
         load_stream(&env, stream_id)
     }
 
+    /// Returns whether a stream record exists for `stream_id`.
+    ///
+    /// Unlike `get_stream`, an unknown id returns `false` instead of
+    /// `Error::StreamNotFound`. Cancelled and drained streams still have stored
+    /// records, so they return `true`. Read-only; requires no authorization.
+    ///
+    /// # Examples
+    ///
+    /// ```rust,no_run
+    /// # use soroban_sdk::{testutils::Address as _, token, Address, Env};
+    /// # use donation_vault::{DonationVault, DonationVaultArgs, DonationVaultClient};
+    /// # let env = Env::default();
+    /// # env.mock_all_auths();
+    /// # let admin = Address::generate(&env);
+    /// # let contract_id = env.register(DonationVault, DonationVaultArgs::__constructor(&admin));
+    /// # let client = DonationVaultClient::new(&env, &contract_id);
+    /// # let token_admin = Address::generate(&env);
+    /// # let sac = env.register_stellar_asset_contract_v2(token_admin.clone());
+    /// # let token_client = token::StellarAssetClient::new(&env, &sac.address());
+    /// # let donor = Address::generate(&env);
+    /// # let ngo = Address::generate(&env);
+    /// # token_client.mint(&donor, &1_000);
+    /// assert!(!client.has_stream(&0));
+    /// let stream_id = client.create_stream(&donor, &ngo, &sac.address(), &1_000, &10);
+    /// assert!(client.has_stream(&stream_id));
+    /// ```
+    pub fn has_stream(env: Env, stream_id: u64) -> bool {
+        env.storage().persistent().has(&DataKey::Stream(stream_id))
+    }
+
     /// Reads multiple streams in a single call, returning one entry per
     /// requested id in the same order (`None` for an id that does not exist).
     /// Read-only; requires no authorization.
@@ -2258,6 +2288,47 @@ impl DonationVault {
             }
         }
         ids
+    }
+
+    /// Returns the total number of streams ever associated with `ngo`.
+    ///
+    /// Counts every entry in the NGO's stream index, including cancelled and
+    /// drained streams, so it is the full size of the list paged by
+    /// `streams_by_ngo`. Transfers remove the stream from the old NGO's index
+    /// and append it to the new NGO's, updating both counts immediately.
+    /// Returns `0` for an NGO that has never had a stream. Read-only; requires
+    /// no authorization.
+    ///
+    /// # Examples
+    ///
+    /// ```rust,no_run
+    /// # use soroban_sdk::{testutils::Address as _, token, Address, Env};
+    /// # use donation_vault::{DonationVault, DonationVaultArgs, DonationVaultClient};
+    /// # let env = Env::default();
+    /// # env.mock_all_auths();
+    /// # let admin = Address::generate(&env);
+    /// # let contract_id = env.register(DonationVault, DonationVaultArgs::__constructor(&admin));
+    /// # let client = DonationVaultClient::new(&env, &contract_id);
+    /// # let token_admin = Address::generate(&env);
+    /// # let sac = env.register_stellar_asset_contract_v2(token_admin.clone());
+    /// # let token_client = token::StellarAssetClient::new(&env, &sac.address());
+    /// # let donor = Address::generate(&env);
+    /// # let ngo = Address::generate(&env);
+    /// # let other = Address::generate(&env);
+    /// # token_client.mint(&donor, &1_000);
+    /// let stream_id = client.create_stream(&donor, &ngo, &sac.address(), &1_000, &10);
+    /// assert_eq!(client.ngo_stream_count(&ngo), 1);
+    /// client.transfer_stream(&stream_id, &other);
+    /// assert_eq!(client.ngo_stream_count(&ngo), 0);
+    /// assert_eq!(client.ngo_stream_count(&other), 1);
+    /// ```
+    pub fn ngo_stream_count(env: Env, ngo: Address) -> u64 {
+        let ngo_streams: Vec<u64> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::NgoStreams(ngo))
+            .unwrap_or_else(|| Vec::new(&env));
+        u64::from(ngo_streams.len())
     }
 
     /// Lists the ids of an NGO's streams that are still live — `Active` or

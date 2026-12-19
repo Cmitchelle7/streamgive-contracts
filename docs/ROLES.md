@@ -94,12 +94,14 @@ for what works while the vault is paused, and the
 | `admin` | Anyone | View. |
 | `pending_admin` | Anyone | View. |
 | `get_stream` | Anyone | View. |
+| `has_stream` | Anyone | View. |
 | `get_streams` | Anyone | View. |
 | `streams_by_donor` | Anyone | View. |
 | `donor_totals` | Anyone | View. |
 | `donor_stream_count` | Anyone | View. Counts every stream the donor has created, cancelled ones included. |
 | `remaining_stream_slots` | Anyone | View. Returns the per-donor cap minus streams created, clamped at zero. |
 | `streams_by_ngo` | Anyone | View. |
+| `ngo_stream_count` | Anyone | View. Counts every stream associated with the NGO, including cancelled and drained ones. |
 | `active_streams_by_ngo` | Anyone | View. Pages only `Active` and `Paused` streams. |
 | `stream_count` | Anyone | View. |
 | `pending_accrual` | Anyone | View. |
@@ -176,6 +178,7 @@ for what works while the vault is paused, and the
 | `total_ngos` | Anyone | View. |
 | `is_approver` | Anyone | View. |
 | `list_approvers` | Anyone | View. |
+| `approver_count` | Anyone | View. |
 | `list_ngos` | Anyone | View. |
 | `list_ngos_page` | Anyone | View. |
 | `metadata_uri` | Anyone | View. |
