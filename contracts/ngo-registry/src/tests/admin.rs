@@ -26,6 +26,22 @@ fn double_init_fails() {
 }
 
 #[test]
+fn pause_registrations_before_init_returns_not_initialized() {
+    let (env, client, _admin) = setup();
+    // The constructor normally sets the admin, so remove it to model the
+    // uninitialized state.
+    env.as_contract(&client.address, || {
+        env.storage().instance().remove(&DataKey::Admin);
+    });
+
+    assert_eq!(
+        client.try_pause_registrations(),
+        Err(Ok(Error::NotInitialized))
+    );
+    assert!(!client.registrations_paused());
+}
+
+#[test]
 #[should_panic]
 fn init_without_admin_auth_fails() {
     let env = Env::default();

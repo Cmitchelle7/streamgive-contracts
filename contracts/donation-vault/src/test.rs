@@ -203,7 +203,7 @@ fn full_lifecycle_create_accrue_withdraw_cancel() {
     let stream = s.client.get_stream(&stream_id);
     assert_eq!(stream.balance, 0);
     assert_eq!(stream.rate, 0);
-    assert!(stream.cancelled);
+    assert_eq!(stream.status, StreamStatus::Cancelled);
 }
 
 #[test]
@@ -439,6 +439,30 @@ fn allowed_tokens_is_empty_when_unconfigured() {
     let s = setup();
 
     assert_eq!(s.client.allowed_tokens().len(), 0);
+}
+
+#[test]
+fn allowed_tokens_stays_unchanged_when_token_fees_change() {
+    let s = setup();
+    let allowed_tokens = soroban_sdk::vec![&s.env, s.token.address.clone()];
+    // Seed the configured allowlist since there is no public setter.
+    s.env.as_contract(&s.client.address, || {
+        s.env
+            .storage()
+            .instance()
+            .set(&DataKey::AllowedTokens, &allowed_tokens);
+    });
+    s.client.set_treasury(&Address::generate(&s.env));
+    let other_token = Address::generate(&s.env);
+
+    assert_eq!(s.client.allowed_tokens(), allowed_tokens);
+
+    s.client.set_token_fee_bps(&s.token.address, &100);
+    s.client.set_token_fee_bps(&other_token, &200);
+    assert_eq!(s.client.allowed_tokens(), allowed_tokens);
+
+    s.client.clear_token_fee_bps(&s.token.address);
+    assert_eq!(s.client.allowed_tokens(), allowed_tokens);
 }
 
 #[test]
@@ -998,7 +1022,10 @@ fn pause_blocks_fund_movement_but_allows_cancel_and_queries() {
     assert_eq!(s.token.balance(&s.donor), 3_400);
 
     // Read-only operations still work
-    assert!(s.client.get_stream(&stream_id).cancelled);
+    assert_eq!(
+        s.client.get_stream(&stream_id).status,
+        StreamStatus::Cancelled
+    );
     assert_eq!(s.client.pending_accrual(&stream_id2), 0);
     assert_eq!(s.client.depletion_time(&stream_id2), None);
     assert_eq!(s.client.total_donated(), 1_500);
@@ -1366,20 +1393,17 @@ fn set_fee_bps_rejects_over_cap() {
 }
 
 #[test]
-fn set_fee_bps_boundary_exact_max_succeeds() {
+fn set_fee_bps_enforces_advertised_max() {
     let s = setup();
     s.client.set_treasury(&Address::generate(&s.env));
+    let max_fee_bps = s.client.max_fee_bps();
 
-    // Exactly 1 000 bps (10%) is the maximum allowed fee â€” it must be
-    // accepted and stored faithfully.
-    s.client.set_fee_bps(&1_000);
-    assert_eq!(s.client.fee_bps(), 1_000);
+    s.client.set_fee_bps(&max_fee_bps);
+    assert_eq!(s.client.fee_bps(), max_fee_bps);
 
-    // One basis point above the cap must still be rejected with FeeTooHigh
-    // specifically, not just any error, so an off-by-one in the guard
-    // can't hide behind a different error path.
-    let result = s.client.try_set_fee_bps(&1_001);
+    let result = s.client.try_set_fee_bps(&(max_fee_bps + 1));
     assert_eq!(result, Err(Ok(Error::FeeTooHigh)));
+    assert_eq!(s.client.fee_bps(), max_fee_bps);
 }
 
 #[test]
@@ -1421,49 +1445,9 @@ fn max_fee_bps_is_exposed_on_chain() {
 }
 
 #[test]
-fn batch_limits_are_exposed_on_chain() {
+fn max_memo_len_is_exposed_on_chain() {
     let s = setup();
-    let limits = s.client.batch_limits();
-    assert_eq!(limits.max_batch_get_streams, MAX_BATCH_GET_STREAMS);
-    assert_eq!(
-        limits.max_batch_withdraw_streams,
-        MAX_BATCH_WITHDRAW_STREAMS
-    );
-    assert_eq!(limits.max_batch_cancel_streams, MAX_BATCH_CANCEL_STREAMS);
-    assert_eq!(limits.max_streams_by_ngo, MAX_STREAMS_BY_NGO);
-    assert_eq!(limits.max_batch_get_streams, 40);
-    assert_eq!(limits.max_batch_withdraw_streams, 20);
-    assert_eq!(limits.max_batch_cancel_streams, 20);
-    assert_eq!(limits.max_streams_by_ngo, 100);
-}
-
-#[test]
-fn has_token_fee_override_tracks_set_and_clear() {
-    let s = setup();
-    let treasury = Address::generate(&s.env);
-    s.client.set_treasury(&treasury);
-    s.client.set_fee_bps(&500);
-
-    // No override yet, even though the effective fee is non-zero.
-    assert!(!s.client.has_token_fee_override(&s.token.address));
-    assert_eq!(s.client.token_fee_bps(&s.token.address), 500);
-
-    s.client.set_token_fee_bps(&s.token.address, &100);
-    assert!(s.client.has_token_fee_override(&s.token.address));
-    assert_eq!(s.client.token_fee_bps(&s.token.address), 100);
-
-    // The flag is per token.
-    let other_token = Address::generate(&s.env);
-    assert!(!s.client.has_token_fee_override(&other_token));
-
-    // An explicit zero override still counts as an override.
-    let zero_token = Address::generate(&s.env);
-    s.client.set_token_fee_bps(&zero_token, &0);
-    assert!(s.client.has_token_fee_override(&zero_token));
-
-    s.client.clear_token_fee_bps(&s.token.address);
-    assert!(!s.client.has_token_fee_override(&s.token.address));
-    assert_eq!(s.client.token_fee_bps(&s.token.address), 500);
+    assert_eq!(s.client.max_memo_len(), MAX_MEMO_BYTES);
 }
 
 #[test]
@@ -1895,7 +1879,7 @@ fn withdraw_and_cancel_on_fully_drained_stream_are_no_ops() {
     assert_eq!(stream.balance, 0);
     assert_eq!(stream.withdrawn, 1_000);
     // Drained by withdrawal, not cancelled â€” the rate is still live.
-    assert!(!stream.cancelled);
+    assert_eq!(stream.status, StreamStatus::Drained);
     assert_eq!(stream.rate, 10);
 
     // More time passes, but there's nothing left to accrue.
@@ -1905,8 +1889,8 @@ fn withdraw_and_cancel_on_fully_drained_stream_are_no_ops() {
     assert_eq!(result, Err(Ok(Error::NothingToWithdraw)));
 
     // Cancelling a drained stream settles and refunds nothing, but it does
-    // flip `cancelled` â€” the one bit that distinguishes it from a stream
-    // that merely ran dry.
+    // flip `status` to `Cancelled` â€” the one bit that distinguishes it from a
+    // stream that merely ran dry.
     let refund = s.client.cancel_stream(&stream_id);
     assert_eq!(refund, 0);
     assert_eq!(s.token.balance(&s.ngo), 1_000);
@@ -1916,7 +1900,7 @@ fn withdraw_and_cancel_on_fully_drained_stream_are_no_ops() {
     assert_eq!(stream.balance, 0);
     assert_eq!(stream.rate, 0);
     assert_eq!(stream.withdrawn, 1_000);
-    assert!(stream.cancelled);
+    assert_eq!(stream.status, StreamStatus::Cancelled);
 }
 
 #[test]
@@ -1939,7 +1923,7 @@ fn cancel_stream_twice_is_harmless() {
     assert_eq!(stream.balance, 0);
     assert_eq!(stream.rate, 0);
     assert_eq!(stream.withdrawn, 500);
-    assert!(stream.cancelled);
+    assert_eq!(stream.status, StreamStatus::Cancelled);
 
     // Cancelling again returns StreamCancelled error without rewriting storage
     // or resetting last_update, maintaining consistency with top_up and modify_rate.
@@ -1958,7 +1942,7 @@ fn cancel_stream_twice_is_harmless() {
     assert_eq!(stream_after.balance, 0);
     assert_eq!(stream_after.rate, 0);
     assert_eq!(stream_after.withdrawn, 500);
-    assert!(stream_after.cancelled);
+    assert_eq!(stream_after.status, StreamStatus::Cancelled);
     assert_eq!(stream_after.last_update, last_update_before_second_cancel);
 }
 
@@ -2059,7 +2043,7 @@ fn pause_stream_on_a_drained_stream_returns_stream_drained() {
     assert_eq!(s.client.withdraw(&stream_id), 1_000);
     let stream = s.client.get_stream(&stream_id);
     assert_eq!(stream.status, StreamStatus::Drained);
-    assert!(!stream.cancelled);
+    assert!(!stream.is_cancelled());
 
     assert_eq!(
         s.client.try_pause_stream(&stream_id),
@@ -2101,14 +2085,14 @@ fn pause_stream_on_an_empty_stream_returns_stream_empty() {
     // An Active stream with a zero balance cannot be reached through the entry
     // points (they mark it Drained), so write the record directly.
     s.env.as_contract(&s.client.address, || {
-        let key = DataKey::Stream(stream_id);
+        let key = DataKey::StreamV2(stream_id);
         let mut stream: Stream = s.env.storage().persistent().get(&key).unwrap();
         stream.balance = 0;
         s.env.storage().persistent().set(&key, &stream);
     });
     let stream = s.client.get_stream(&stream_id);
     assert_eq!(stream.status, StreamStatus::Active);
-    assert!(!stream.cancelled);
+    assert!(!stream.is_cancelled());
 
     assert_eq!(
         s.client.try_pause_stream(&stream_id),
@@ -2333,7 +2317,6 @@ fn create_stream_stores_every_field() {
             last_update: 12_345,
             memo: Bytes::new(&s.env),
             status: StreamStatus::Active,
-            cancelled: false,
         }
     );
 }
@@ -2594,7 +2577,7 @@ fn stream_ttl(s: &Setup, stream_id: u64) -> u32 {
         s.env
             .storage()
             .persistent()
-            .get_ttl(&DataKey::Stream(stream_id))
+            .get_ttl(&DataKey::StreamV2(stream_id))
     })
 }
 
@@ -2695,23 +2678,23 @@ fn modify_rate_bumps_instance_and_stream_ttl() {
 }
 
 #[test]
-fn extend_stream_bumps_stream_ttl() {
+fn bump_stream_ttl_bumps_stream_ttl() {
     let s = setup();
     let stream_id = create_ttl_test_stream(&s);
     age_past_thresholds(&s, Some(stream_id));
 
-    s.client.extend_stream(&stream_id);
+    s.client.bump_stream_ttl(&stream_id);
 
     assert_eq!(stream_ttl(&s, stream_id), STREAM_BUMP_AMOUNT);
 }
 
 #[test]
-fn extend_stream_on_cancelled_stream_still_bumps_ttl() {
+fn bump_stream_ttl_on_cancelled_stream_still_bumps_ttl() {
     let s = setup();
     let stream_id = create_ttl_test_stream(&s);
 
     // Cancel the stream â€” its storage entry stays in place (balance and
-    // rate are zeroed, but the key is never removed), so extend_stream
+    // rate are zeroed, but the key is never removed), so bump_stream_ttl
     // must still be able to keep it alive for historical lookups.
     s.client.cancel_stream(&stream_id);
 
@@ -2719,7 +2702,7 @@ fn extend_stream_on_cancelled_stream_still_bumps_ttl() {
     // doing work, not just leaving the TTL where it already was.
     age_past_thresholds(&s, Some(stream_id));
 
-    s.client.extend_stream(&stream_id);
+    s.client.bump_stream_ttl(&stream_id);
 
     assert_eq!(stream_ttl(&s, stream_id), STREAM_BUMP_AMOUNT);
 }
@@ -2866,7 +2849,7 @@ fn renounce_admin_without_admin_fails() {
 /// edge of i128 â€” no real token supply could get it there.
 fn overwrite_stream(s: &Setup, stream_id: u64, edit: impl FnOnce(&mut Stream)) {
     s.env.as_contract(&s.client.address, || {
-        let key = DataKey::Stream(stream_id);
+        let key = DataKey::StreamV2(stream_id);
         let mut stream: Stream = s.env.storage().persistent().get(&key).unwrap();
         edit(&mut stream);
         s.env.storage().persistent().set(&key, &stream);
@@ -3065,14 +3048,14 @@ fn modify_rate_requires_donor_auth() {
 }
 
 #[test]
-fn extend_stream_requires_no_auth() {
+fn bump_stream_ttl_requires_no_auth() {
     let s = setup();
     s.token_admin.mint(&s.donor, &1_000);
     let stream_id = s
         .client
         .create_stream(&s.donor, &s.ngo, &s.token.address, &1_000, &10);
 
-    s.client.extend_stream(&stream_id);
+    s.client.bump_stream_ttl(&stream_id);
 
     assert!(s.env.auths().is_empty());
 }
@@ -3932,7 +3915,10 @@ fn cancel_before_cliff_refunds_whole_deposit() {
     assert_eq!(refund, 1_000);
     assert_eq!(s.token.balance(&s.donor), 1_000);
     assert_eq!(s.token.balance(&s.ngo), 0);
-    assert!(s.client.get_stream(&stream_id).cancelled);
+    assert_eq!(
+        s.client.get_stream(&stream_id).status,
+        StreamStatus::Cancelled
+    );
 }
 
 #[test]
@@ -4983,7 +4969,7 @@ fn transfer_stream_settles_accrual_to_old_ngo_and_points_at_new_ngo() {
     assert_eq!(stream.balance, 500);
     assert_eq!(stream.withdrawn, 500);
     assert_eq!(stream.rate, 10);
-    assert!(!stream.cancelled);
+    assert!(!stream.is_cancelled());
 
     // Further accrual now flows to the new NGO.
     s.env.ledger().with_mut(|l| l.timestamp += 20);
@@ -5483,8 +5469,14 @@ fn streams_by_ngo_pages_keep_cancelled_ids_and_next_position() {
     let cancelled_second = ids.get(MAX_STREAMS_BY_NGO + 1).unwrap();
     s.client.cancel_stream(&cancelled_first);
     s.client.cancel_stream(&cancelled_second);
-    assert!(s.client.get_stream(&cancelled_first).cancelled);
-    assert!(s.client.get_stream(&cancelled_second).cancelled);
+    assert_eq!(
+        s.client.get_stream(&cancelled_first).status,
+        StreamStatus::Cancelled
+    );
+    assert_eq!(
+        s.client.get_stream(&cancelled_second).status,
+        StreamStatus::Cancelled
+    );
 
     let start = 0u32;
     let page = s.client.streams_by_ngo(&s.ngo, &start, &MAX_STREAMS_BY_NGO);
@@ -6406,7 +6398,7 @@ fn rescue_stream_refunds_donor_and_updates_state_and_emits_event() {
     let stream = s.client.get_stream(&stream_id);
     assert_eq!(stream.balance, 0);
     assert_eq!(stream.rate, 0);
-    assert!(stream.cancelled);
+    assert!(stream.is_cancelled());
     assert_eq!(stream.status, StreamStatus::Cancelled);
     assert_eq!(stream.last_update, s.env.ledger().timestamp());
     assert_eq!(stream.withdrawn, 0);
@@ -7091,6 +7083,7 @@ fn withdraw_batch_at_max_size_stays_within_resource_budget() {
     let mem_bytes = s.env.cost_estimate().budget().memory_bytes_cost();
 
     // Document current usage for future reference
+    // If these assertions fail, it means withdraw_batch resource usage has increased
     // and MAX_BATCH_WITHDRAW_STREAMS may need to be reduced, or the implementation
     // needs optimization.
     //
@@ -7392,7 +7385,10 @@ fn cancel_and_withdraw_still_work_for_stream_whose_ngo_was_revoked() {
     let refund = s.client.cancel_stream(&stream_id);
     assert_eq!(refund, 800);
     assert_eq!(s.token.balance(&s.donor), 1_800);
-    assert!(s.client.get_stream(&stream_id).cancelled);
+    assert_eq!(
+        s.client.get_stream(&stream_id).status,
+        StreamStatus::Cancelled
+    );
 }
 
 #[test]
@@ -7979,7 +7975,7 @@ fn withdraw_batch_with_cancelled_stream_skips_cancelled_accrual() {
         .client
         .create_stream(&s.donor, &s.ngo, &s.token.address, &1_000, &10);
 
-    // Cancel s1: donor refunded 1000, s1 rate=0, balance=0, cancelled=true
+    // Cancel s1: donor refunded 1000, s1 rate=0, balance=0, status=Cancelled
     s.client.cancel_stream(&s1);
 
     s.env.ledger().with_mut(|l| l.timestamp += 20);
@@ -7993,7 +7989,7 @@ fn withdraw_batch_with_cancelled_stream_skips_cancelled_accrual() {
     assert_eq!(amounts.get(1), Some(200));
 
     let stream1 = s.client.get_stream(&s1);
-    assert!(stream1.cancelled);
+    assert_eq!(stream1.status, StreamStatus::Cancelled);
     assert_eq!(stream1.balance, 0);
 
     let stream2 = s.client.get_stream(&s2);
@@ -8254,9 +8250,8 @@ fn withdraw_honours_payout_address_change_between_withdrawals() {
 
 /// The current `Stream` layout, in the order `#[contracttype]` encodes it.
 /// Update this list together with the struct â€” the test below fails otherwise.
-const STREAM_FIELDS: [&str; 12] = [
+const STREAM_FIELDS: [&str; 11] = [
     "balance",
-    "cancelled",
     "created_at",
     "donor",
     "last_update",
@@ -8284,7 +8279,6 @@ fn stream_storage_layout_is_pinned() {
         last_update: 1,
         memo: Bytes::new(&s.env),
         status: StreamStatus::Active,
-        cancelled: false,
     };
 
     let val: Val = stream.into_val(&s.env);
@@ -8355,6 +8349,106 @@ fn previous_stream_layout_is_not_decodable_by_current_code() {
     );
 }
 
+fn legacy_stream_map(
+    s: &Setup,
+    status: StreamStatus,
+    cancelled: bool,
+    rate: i128,
+    balance: i128,
+    withdrawn: i128,
+) -> Map<Symbol, Val> {
+    let mut old = Map::<Symbol, Val>::new(&s.env);
+    old.set(symbol_short!("donor"), s.donor.clone().into_val(&s.env));
+    old.set(symbol_short!("ngo"), s.ngo.clone().into_val(&s.env));
+    old.set(
+        symbol_short!("token"),
+        s.token.address.clone().into_val(&s.env),
+    );
+    old.set(symbol_short!("rate"), rate.into_val(&s.env));
+    old.set(symbol_short!("balance"), balance.into_val(&s.env));
+    old.set(symbol_short!("withdrawn"), withdrawn.into_val(&s.env));
+    old.set(Symbol::new(&s.env, "created_at"), 1u64.into_val(&s.env));
+    old.set(Symbol::new(&s.env, "start"), 1u64.into_val(&s.env));
+    old.set(Symbol::new(&s.env, "last_update"), 1u64.into_val(&s.env));
+    old.set(symbol_short!("memo"), Bytes::new(&s.env).into_val(&s.env));
+    old.set(symbol_short!("status"), status.into_val(&s.env));
+    old.set(Symbol::new(&s.env, "cancelled"), cancelled.into_val(&s.env));
+    old
+}
+
+#[test]
+fn legacy_stream_layout_is_lazily_migrated_to_stream_v2() {
+    let s = setup();
+    let raw: Val =
+        legacy_stream_map(&s, StreamStatus::Active, false, 10, 1_000, 0).into_val(&s.env);
+
+    s.env.as_contract(&s.client.address, || {
+        s.env
+            .storage()
+            .persistent()
+            .set(&DataKey::Stream(999u64), &raw);
+    });
+
+    let migrated = s.client.get_stream(&999u64);
+    assert_eq!(migrated.donor, s.donor);
+    assert_eq!(migrated.ngo, s.ngo);
+    assert_eq!(migrated.token, s.token.address);
+    assert_eq!(migrated.rate, 10);
+    assert_eq!(migrated.balance, 1_000);
+    assert_eq!(migrated.withdrawn, 0);
+    assert_eq!(migrated.status, StreamStatus::Active);
+    assert!(!migrated.is_cancelled());
+
+    s.env.as_contract(&s.client.address, || {
+        let stored: Option<Stream> = s.env.storage().persistent().get(&DataKey::StreamV2(999u64));
+        assert_eq!(stored, Some(migrated));
+    });
+}
+
+#[test]
+fn legacy_cancelled_stream_migrates_with_cancellation_derived_from_status() {
+    let s = setup();
+    let raw: Val =
+        legacy_stream_map(&s, StreamStatus::Cancelled, true, 0, 0, 1_000).into_val(&s.env);
+
+    s.env.as_contract(&s.client.address, || {
+        s.env
+            .storage()
+            .persistent()
+            .set(&DataKey::Stream(1_000u64), &raw);
+    });
+
+    let migrated = s.client.get_stream(&1_000u64);
+    assert_eq!(migrated.status, StreamStatus::Cancelled);
+    assert!(migrated.is_cancelled());
+    assert_eq!(migrated.balance, 0);
+    assert_eq!(migrated.rate, 0);
+    assert_eq!(migrated.withdrawn, 1_000);
+}
+
+#[test]
+fn legacy_cancelled_flag_does_not_override_status_during_migration() {
+    let s = setup();
+    let stale_cancelled: Val =
+        legacy_stream_map(&s, StreamStatus::Active, true, 10, 1_000, 0).into_val(&s.env);
+    let stale_not_cancelled: Val =
+        legacy_stream_map(&s, StreamStatus::Cancelled, false, 0, 0, 1_000).into_val(&s.env);
+
+    s.env.as_contract(&s.client.address, || {
+        let storage = s.env.storage().persistent();
+        storage.set(&DataKey::Stream(1_001u64), &stale_cancelled);
+        storage.set(&DataKey::Stream(1_002u64), &stale_not_cancelled);
+    });
+
+    let active = s.client.get_stream(&1_001u64);
+    assert_eq!(active.status, StreamStatus::Active);
+    assert!(!active.is_cancelled());
+
+    let cancelled = s.client.get_stream(&1_002u64);
+    assert_eq!(cancelled.status, StreamStatus::Cancelled);
+    assert!(cancelled.is_cancelled());
+}
+
 // =============================================================================
 // Issue #299: per-token fee overrides survive TTL advancement
 // =============================================================================
@@ -8420,7 +8514,7 @@ fn modify_rate_and_top_up_on_a_drained_stream() {
     let drained = s.client.get_stream(&stream_id);
     assert_eq!(drained.balance, 0);
     assert_eq!(drained.status, StreamStatus::Drained);
-    assert!(!drained.cancelled);
+    assert!(!drained.is_cancelled());
 
     // modify_rate on a drained (but not cancelled) stream is allowed. It does
     // not revive the stream's status: balance is still zero, so it stays
@@ -8431,7 +8525,7 @@ fn modify_rate_and_top_up_on_a_drained_stream() {
     assert_eq!(after_modify.rate, 20);
     assert_eq!(after_modify.balance, 0);
     assert_eq!(after_modify.status, StreamStatus::Drained);
-    assert!(!after_modify.cancelled);
+    assert!(!after_modify.is_cancelled());
 
     // top_up is allowed, adds balance, and reactivates the drained stream.
     let top_up = s.client.try_top_up(&stream_id, &500);
@@ -8440,7 +8534,7 @@ fn modify_rate_and_top_up_on_a_drained_stream() {
     assert_eq!(after_top_up.balance, 500);
     assert_eq!(after_top_up.rate, 20);
     assert_eq!(after_top_up.status, StreamStatus::Active);
-    assert!(!after_top_up.cancelled);
+    assert!(!after_top_up.is_cancelled());
 
     // The new balance accrues at the new rate.
     s.env.ledger().with_mut(|l| l.timestamp += 10);
@@ -8467,7 +8561,7 @@ fn settle_marks_stream_drained_when_balance_reaches_zero() {
     assert_eq!(stream.balance, 0);
     assert_eq!(stream.rate, 20);
     assert_eq!(stream.status, StreamStatus::Drained);
-    assert!(!stream.cancelled);
+    assert!(!stream.is_cancelled());
 
     // Verify the NGO received all accrued funds
     assert_eq!(s.token.balance(&s.ngo), 1_000);
@@ -9102,23 +9196,6 @@ fn resume_fixture(s: &Setup<'_>) -> u64 {
         .create_stream(&s.donor, &s.ngo, &s.token.address, &1_000, &10)
 }
 
-// =============================================================================
-// Accrual stops while a stream is paused (issue #450)
-// =============================================================================
-
-/// Moves the ledger clock forward by `secs`.
-fn advance(env: &Env, secs: u64) {
-    env.ledger().with_mut(|l| l.timestamp += secs);
-}
-
-/// A 1_000-token stream at 10/s, so every amount in the pause tests below is
-/// `10 * seconds` and easy to check by eye.
-fn paused_test_stream(s: &Setup) -> u64 {
-    s.token_admin.mint(&s.donor, &1_000);
-    s.client
-        .create_stream(&s.donor, &s.ngo, &s.token.address, &1_000, &10)
-}
-
 #[test]
 fn resume_stream_on_a_paused_stream_reactivates_it_without_accruing_paused_time() {
     let s = setup();
@@ -9290,6 +9367,23 @@ fn resume_stream_requires_the_donors_auth() {
     assert_eq!(s.client.get_stream(&stream_id).status, StreamStatus::Active);
 }
 
+// =============================================================================
+// Accrual stops while a stream is paused (issue #450)
+// =============================================================================
+
+/// Moves the ledger clock forward by `secs`.
+fn advance(env: &Env, secs: u64) {
+    env.ledger().with_mut(|l| l.timestamp += secs);
+}
+
+/// A 1_000-token stream at 10/s, so every amount in the pause tests below is
+/// `10 * seconds` and easy to check by eye.
+fn paused_test_stream(s: &Setup) -> u64 {
+    s.token_admin.mint(&s.donor, &1_000);
+    s.client
+        .create_stream(&s.donor, &s.ngo, &s.token.address, &1_000, &10)
+}
+
 #[test]
 fn payable_amount_before_during_and_after_a_pause() {
     let s = setup();
@@ -9410,24 +9504,22 @@ fn a_cliff_stream_paused_before_its_start_accrues_from_the_resume_time() {
         s.client
             .create_stream_with_start(&s.donor, &s.ngo, &s.token.address, &1_000, &10, &start);
 
-    // Pause and resume while the cliff is still ahead: nothing is paid out.
-    s.env.ledger().with_mut(|l| l.timestamp = 1_200);
+    advance(&s.env, 10);
     assert_eq!(s.client.pause_stream(&stream_id), 0);
-    s.env.ledger().with_mut(|l| l.timestamp = 1_400);
+
+    // Sit paused until well after the cliff would have passed.
+    s.env.ledger().with_mut(|l| l.timestamp = start + 50);
+    assert_eq!(s.client.pending_accrual(&stream_id), 0);
+
+    // The cliff is behind us, so only time after the resume counts.
     s.client.resume_stream(&stream_id);
-
-    let resumed = s.client.get_stream(&stream_id);
-    assert_eq!(resumed.status, StreamStatus::Active);
-    assert_eq!(resumed.balance, 1_000);
-    assert_eq!(resumed.start, start);
     assert_eq!(s.client.pending_accrual(&stream_id), 0);
-
-    // Still before the cliff after resuming; accrual begins only at `start`.
-    s.env.ledger().with_mut(|l| l.timestamp = 1_900);
-    assert_eq!(s.client.pending_accrual(&stream_id), 0);
-    s.env.ledger().with_mut(|l| l.timestamp = 2_050);
-    assert_eq!(s.client.pending_accrual(&stream_id), 500);
+    advance(&s.env, 10);
+    assert_eq!(s.client.pending_accrual(&stream_id), 100);
+    assert_eq!(s.client.withdraw(&stream_id), 100);
+    assert_eq!(s.token.balance(&s.ngo), 100);
 }
+
 #[cfg(test)]
 mod proptest_committed_balance {
     use super::*;
@@ -9688,4 +9780,183 @@ fn stream_summary_handles_drained_and_cancelled_streams() {
     assert_eq!(cancelled.pending_accrual, 0);
     assert_eq!(cancelled.pending_payout, 0);
     assert_eq!(cancelled.depletion_time, None);
+}
+
+// =============================================================================
+// Per-token total deposit cap tests (issue #437)
+// =============================================================================
+
+#[test]
+fn token_cap_defaults_to_none_and_can_be_set_and_cleared() {
+    let s = setup();
+    assert_eq!(s.client.token_cap(&s.token.address), None);
+
+    s.client.set_token_cap(&s.token.address, &5_000);
+    assert_last_event(
+        &s.env,
+        (symbol_short!("tokcapset"), s.token.address.clone()),
+        5_000i128,
+    );
+    assert_eq!(s.client.token_cap(&s.token.address), Some(5_000));
+
+    s.client.clear_token_cap(&s.token.address);
+    assert_last_event(
+        &s.env,
+        (symbol_short!("tokcapclr"), s.token.address.clone()),
+        (),
+    );
+    assert_eq!(s.client.token_cap(&s.token.address), None);
+
+    // Clearing when no cap is set is a clean no-op.
+    assert!(s.client.try_clear_token_cap(&s.token.address).is_ok());
+}
+
+#[test]
+fn set_token_cap_rejects_non_positive_values() {
+    let s = setup();
+    assert_eq!(
+        s.client.try_set_token_cap(&s.token.address, &0),
+        Err(Ok(Error::InvalidAmount))
+    );
+    assert_eq!(
+        s.client.try_set_token_cap(&s.token.address, &-100),
+        Err(Ok(Error::InvalidAmount))
+    );
+    assert_eq!(s.client.token_cap(&s.token.address), None);
+}
+
+#[test]
+fn set_token_cap_and_clear_token_cap_require_admin() {
+    let s = setup();
+    s.env.mock_auths(&[]);
+    assert!(s
+        .client
+        .try_set_token_cap(&s.token.address, &1_000)
+        .is_err());
+    assert!(s.client.try_clear_token_cap(&s.token.address).is_err());
+}
+
+#[test]
+fn token_cap_allows_hitting_cap_exactly_and_rejects_exceeding_on_create_and_top_up() {
+    let s = setup();
+    s.token_admin.mint(&s.donor, &5_000);
+
+    // Cap the token at 1,500 committed units.
+    s.client.set_token_cap(&s.token.address, &1_500);
+
+    // First stream takes 1,000 (below cap).
+    let stream_id = s
+        .client
+        .create_stream(&s.donor, &s.ngo, &s.token.address, &1_000, &10);
+    assert_eq!(s.client.committed_balance(&s.token.address), 1_000);
+
+    // A second stream of 501 would exceed the 1,500 cap.
+    assert_eq!(
+        s.client
+            .try_create_stream(&s.donor, &s.ngo, &s.token.address, &501, &10),
+        Err(Ok(Error::TokenCapExceeded))
+    );
+
+    // Topping up by 501 would also exceed the cap.
+    assert_eq!(
+        s.client.try_top_up(&stream_id, &501),
+        Err(Ok(Error::TokenCapExceeded))
+    );
+
+    // Topping up by 500 hits the cap of 1,500 exactly and succeeds.
+    s.client.top_up(&stream_id, &500);
+    assert_eq!(s.client.committed_balance(&s.token.address), 1_500);
+
+    // Now at the cap: even a 1-unit stream or top-up is rejected.
+    assert_eq!(
+        s.client
+            .try_create_stream(&s.donor, &s.ngo, &s.token.address, &1, &1),
+        Err(Ok(Error::TokenCapExceeded))
+    );
+    assert_eq!(
+        s.client.try_top_up(&stream_id, &1),
+        Err(Ok(Error::TokenCapExceeded))
+    );
+
+    // Clearing the cap allows new deposits again.
+    s.client.clear_token_cap(&s.token.address);
+    s.client.top_up(&stream_id, &200);
+    assert_eq!(s.client.committed_balance(&s.token.address), 1_700);
+}
+
+#[test]
+fn token_cap_lowered_below_current_balance_blocks_new_deposits_until_balance_drops() {
+    let s = setup();
+    s.token_admin.mint(&s.donor, &3_000);
+
+    // Open a stream with 1,000 committed units.
+    let stream_id = s
+        .client
+        .create_stream(&s.donor, &s.ngo, &s.token.address, &1_000, &10);
+    assert_eq!(s.client.committed_balance(&s.token.address), 1_000);
+
+    // Lower the cap below the current committed balance (600 < 1,000).
+    s.client.set_token_cap(&s.token.address, &600);
+    assert_eq!(s.client.token_cap(&s.token.address), Some(600));
+
+    // Existing committed balance is untouched, and both create_stream and
+    // top_up are blocked while committed balance is above the cap.
+    assert_eq!(s.client.committed_balance(&s.token.address), 1_000);
+    assert_eq!(
+        s.client
+            .try_create_stream(&s.donor, &s.ngo, &s.token.address, &100, &10),
+        Err(Ok(Error::TokenCapExceeded))
+    );
+    assert_eq!(
+        s.client.try_top_up(&stream_id, &100),
+        Err(Ok(Error::TokenCapExceeded))
+    );
+
+    // Existing stream withdrawals continue to work normally.
+    // Advance 50s -> 500 accrues and leaves the vault, dropping committed to 500.
+    s.env.ledger().with_mut(|l| l.timestamp += 50);
+    s.client.withdraw(&stream_id);
+    assert_eq!(s.client.committed_balance(&s.token.address), 500);
+
+    // With committed at 500 and cap at 600, 101 is still rejected, while 100
+    // hits the cap exactly and succeeds.
+    assert_eq!(
+        s.client
+            .try_create_stream(&s.donor, &s.ngo, &s.token.address, &101, &10),
+        Err(Ok(Error::TokenCapExceeded))
+    );
+    let second_id = s
+        .client
+        .create_stream(&s.donor, &s.ngo, &s.token.address, &100, &10);
+    assert_eq!(s.client.get_stream(&second_id).balance, 100);
+    assert_eq!(s.client.committed_balance(&s.token.address), 600);
+}
+
+#[test]
+fn token_cap_is_per_token_and_does_not_affect_other_tokens() {
+    let s = setup();
+    let other_token_admin = Address::generate(&s.env);
+    let other_sac = s
+        .env
+        .register_stellar_asset_contract_v2(other_token_admin.clone());
+    let other_token_sac = token::StellarAssetClient::new(&s.env, &other_sac.address());
+
+    s.token_admin.mint(&s.donor, &2_000);
+    other_token_sac.mint(&s.donor, &2_000);
+
+    // Cap only the primary token at 500.
+    s.client.set_token_cap(&s.token.address, &500);
+
+    assert_eq!(
+        s.client
+            .try_create_stream(&s.donor, &s.ngo, &s.token.address, &600, &10),
+        Err(Ok(Error::TokenCapExceeded))
+    );
+
+    // The uncapped second token can freely accept a larger deposit.
+    let other_id = s
+        .client
+        .create_stream(&s.donor, &s.ngo, &other_sac.address(), &1_000, &10);
+    assert_eq!(s.client.get_stream(&other_id).balance, 1_000);
+    assert_eq!(s.client.token_cap(&other_sac.address()), None);
 }

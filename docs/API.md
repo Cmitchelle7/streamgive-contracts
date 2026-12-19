@@ -34,7 +34,7 @@ abort the invocation.
 | `depletion_time` | `stream_id: u64` / `Result<Option<u64>, Error>` | none | `StreamNotFound` | — |
 | `pending_payout` | `stream_id: u64` / `Result<(i128, i128), Error>` (net, fee) | none | `StreamNotFound` | — |
 | `pending_refund` | `stream_id: u64` / `Result<i128, Error>` | none | `StreamNotFound` | — |
-| `extend_stream` | `stream_id: u64` / `Result<(), Error>` | none | `StreamNotFound` | — |
+| `bump_stream_ttl` | `stream_id: u64` / `Result<(), Error>` | none | `StreamNotFound` | — |
 | `pause` | none / `Result<(), Error>` | admin | `NotInitialized`, `AlreadyPaused`, `AdminRenounced` | `pause` |
 | `unpause` | none / `Result<(), Error>` | admin | `NotInitialized`, `AlreadyUnpaused`, `AdminRenounced` | `unpause` |
 | `paused` | none / `bool` | none | — | — |
@@ -98,6 +98,11 @@ abort the invocation.
 | `sweep_surplus_to` | `token: Address, amount: i128, destination: Address` / `Result<(), Error>` | admin | `InvalidSweepDestination`, `SweepExceedsSurplus`, `InvalidAmount`, `ContractPaused`, `AdminRenounced` | `sweep` |
 | `upgrade` | `new_wasm_hash: BytesN<32>` / `Result<(), Error>` | admin | `UpgradeTimelockEnabled`, `AdminRenounced` | `upgrade` |
 
+`Stream` carries `status: StreamStatus` and no separate `cancelled` field.
+Cancellation is derived from `status == StreamStatus::Cancelled` (or
+`Stream::is_cancelled()` in Rust). Legacy stream entries are migrated on read to
+`DataKey::StreamV2(u64)`.
+
 ## ngo-registry
 
 The registry follows the same `admin` and pending-admin meanings. `get_ngo`
@@ -133,6 +138,8 @@ returns `NotRegistered`; boolean/list views return empty/false for absent data.
 | `set_categories` | `owner: Address, categories: u32` / `Result<(), Error>` | owner | `InvalidCategories`, `NotRegistered`, `AlreadyVerified` | `catset` |
 | `categories` | `owner: Address` / `u32` | none | — | — |
 | `get_ngo` | `owner: Address` / `Result<Ngo, Error>` | none | `NotRegistered` | — |
+| `pending_owner` | `owner: Address` / `Option<Address>` | none | — | — |
+| `is_name_available` | `name: String` / `bool` | none | — | — |
 | `is_verified` | `owner: Address` / `bool` | none | — | — |
 | `verification_status` | `owner: Address` / `VerificationStatus` | none | — | — |
 | `ngo_count` | none / `u64` | none | — | — |
@@ -143,7 +150,7 @@ returns `NotRegistered`; boolean/list views return empty/false for absent data.
 | `batch_approve` | `approver: Address, owners: Vec<Address>` / `Result<(), Error>` | approver | above; atomic on failure | one `approved` per owner |
 | `revoke_ngo` | `approver: Address, ngo_owner: Address` / `Result<(), Error>` | approver | `NotApprover`, `NotRegistered`, `NotVerified` | `revoked` |
 | `renew_ngo` | `ngo_owner: Address` / `Result<(), Error>` | admin | `NoVerifyPeriod`, `NotRegistered`, `NotVerified`, `ArithmeticOverflow` | `renew` |
-| `touch_ngo` | `owner: Address` / `Result<(), Error>` | none | `NotRegistered` | — |
+| `bump_ngo_ttl` | `owner: Address` / `Result<(), Error>` | none | `NotRegistered` | — |
 | `propose_owner_transfer` | `current_owner: Address, new_owner: Address` / `Result<(), Error>` | current owner | `InvalidAdmin`, `NotRegistered` | `ownprop` |
 | `accept_owner_transfer` | `old_owner: Address, new_owner: Address` / `Result<(), Error>` | new owner | `NotRegistered`, `NoPendingAdmin`, `AlreadyRegistered` | `ownaccpt` |
 | `cancel_owner_transfer` | `owner: Address` / `Result<(), Error>` | owner | `NotRegistered`, `NoPendingAdmin` | `owncancel` |

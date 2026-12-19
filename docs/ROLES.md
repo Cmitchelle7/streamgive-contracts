@@ -20,7 +20,7 @@ entry point, update the table in the same PR.
 | **Donor** | The address that funded a stream (`stream.donor`), or the `donor` argument when creating one. | That address must sign. |
 | **NGO** | The stream's recipient (`stream.ngo`), or the `ngo` argument of the vault's NGO-scoped calls. In the registry, the `owner` of an NGO entry. | That address must sign. The NGO's payout address (`set_payout_address`) receives funds but cannot authorize anything. |
 | **Deployer** | Whoever deploys the contract. | `__constructor` runs once, inside the deploy transaction, and cannot be called again. |
-| **Anyone** | Any caller. | No `require_auth`. Views only read state. `extend_stream` and `touch_ngo` only extend TTLs. |
+| **Anyone** | Any caller. | No `require_auth`. Views only read state. `bump_stream_ttl` and `bump_ngo_ttl` only extend TTLs. |
 
 There is no **treasury** role. The treasury address receives protocol fees and
 `sweep_surplus` transfers, but no entry point requires its signature. Only the
@@ -57,6 +57,8 @@ for what works while the vault is paused, and the
 | `clear_max_rate` | Admin | |
 | `set_max_deposit_per_stream` | Admin | |
 | `clear_max_deposit_per_stream` | Admin | |
+| `set_token_cap` | Admin | |
+| `clear_token_cap` | Admin | |
 | `set_min_duration` | Admin | |
 | `set_registry` | Admin | |
 | `clear_registry` | Admin | |
@@ -72,6 +74,7 @@ for what works while the vault is paused, and the
 | `create_stream_with_start` | Donor | As `create_stream`. |
 | `create_stream_with_memo` | Donor | As `create_stream`. |
 | `set_memo` | Donor | The stream's donor. Rejected on a cancelled stream. |
+| `reduce_balance` | Donor | The stream's donor. Returns unspent balance while keeping the stream active. |
 | `top_up` | Donor | The stream's donor. |
 | `modify_rate` | Donor | The stream's donor. |
 | `reduce_balance` | Donor | The stream's donor. Withdraws uncommitted balance back to the donor without cancelling the stream. |
@@ -84,7 +87,7 @@ for what works while the vault is paused, and the
 | `withdraw_batch` | NGO | All streams must share one NGO, which signs. |
 | `withdraw_all` | NGO | The `ngo` argument signs, once the page contains a stream. An empty page needs no signature and moves nothing. |
 | `set_payout_address` | NGO | The `ngo` argument signs. |
-| `extend_stream` | Anyone | TTL bump only. |
+| `bump_stream_ttl` | Anyone | TTL bump only. |
 | `total_donated` | Anyone | View. |
 | `total_withdrawn` | Anyone | View. |
 | `total_fees_collected` | Anyone | View. |
@@ -119,7 +122,9 @@ for what works while the vault is paused, and the
 | `max_streams_per_donor` | Anyone | View. |
 | `max_rate` | Anyone | View. |
 | `max_deposit_per_stream` | Anyone | View. |
+| `token_cap` | Anyone | View. |
 | `min_duration` | Anyone | View. |
+| `max_memo_len` | Anyone | View. |
 | `registry` | Anyone | View. |
 | `payout_address` | Anyone | View. |
 | `upgrade_delay` | Anyone | View. |
@@ -165,7 +170,7 @@ for what works while the vault is paused, and the
 | `cancel_owner_transfer` | NGO | The `owner` argument signs. |
 | `accept_owner_transfer` | Pending NGO owner | The `new_owner` argument signs. Step 2 of an owner transfer. |
 | `set_country_code` | NGO | The `owner` argument signs. |
-| `touch_ngo` | Anyone | TTL bump only. |
+| `bump_ngo_ttl` | Anyone | TTL bump only. |
 | `admin` | Anyone | View. |
 | `pending_admin` | Anyone | View. |
 | `total_ngos` | Anyone | View. |
@@ -175,8 +180,10 @@ for what works while the vault is paused, and the
 | `list_ngos_page` | Anyone | View. |
 | `metadata_uri` | Anyone | View. |
 | `owner_by_name` | Anyone | View. |
+| `is_name_available` | Anyone | View. Reports whether `name` is valid and unused after `register` normalization. |
 | `categories` | Anyone | View. |
 | `get_ngo` | Anyone | View. |
+| `pending_owner` | Anyone | View. |
 | `is_verified` | Anyone | View. |
 | `ngo_count` | Anyone | View. |
 | `max_name_len` | Anyone | View. Returns the maximum NGO name length in bytes. |
