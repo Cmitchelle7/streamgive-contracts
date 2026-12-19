@@ -366,8 +366,7 @@ pub enum DataKey {
     /// means registrations are open. See `pause_registrations` / `resume_registrations`.
     RegistrationsPaused,
     /// Seconds that must elapse between `propose_upgrade` and
-    /// `execute_upgrade`. Zero (or absent) means the timelock is disabled and
-    /// the immediate `upgrade` entry point is allowed.
+    /// `execute_upgrade`. Zero (or absent) means the timelock is disabled.
     UpgradeDelay,
     /// The upgrade recorded by `propose_upgrade` and not yet executed or
     /// cancelled. Absent means no upgrade is pending.
@@ -1951,6 +1950,45 @@ impl NgoRegistry {
         env.storage().persistent().get(&name_key(&env, &name))
     }
 
+    /// Reports whether `name` is free to be claimed by a new registration,
+    /// using the same validation and canonicalisation as `register`.
+    ///
+    /// Names are compared after trimming leading and trailing ASCII whitespace
+    /// and lowercasing ASCII letters, so `"Example NGO"`, `"example ngo"` and
+    /// `"  EXAMPLE NGO  "` all refer to the same claim. Returns `false` when
+    /// the canonical name is already held, and also when `name` would be
+    /// rejected by `register`'s validation rules (empty, too long, control
+    /// characters, or no visible characters). Registration pause state is
+    /// deliberately not folded in: this answers only the name-uniqueness
+    /// question, and `registrations_paused` answers whether new applications
+    /// are currently accepted. Never errors or panics.
+    ///
+    /// # Examples
+    ///
+    /// ```rust,no_run
+    /// # use soroban_sdk::{testutils::Address as _, Address, Env, String};
+    /// # use ngo_registry::{NgoRegistry, NgoRegistryClient};
+    /// # let env = Env::default();
+    /// # env.mock_all_auths();
+    /// # let contract_id = env.register(NgoRegistry, ());
+    /// # let client = NgoRegistryClient::new(&env, &contract_id);
+    /// # let admin = Address::generate(&env);
+    /// # client.init(&admin);
+    /// # let owner = Address::generate(&env);
+    /// let name = String::from_str(&env, "Example NGO");
+    /// assert!(client.is_name_available(&name));
+    /// client.register(&owner, &name);
+    /// assert!(!client.is_name_available(&name));
+    /// assert!(!client.is_name_available(&String::from_str(&env, "  example ngo  ")));
+    /// ```
+    pub fn is_name_available(env: Env, name: String) -> bool {
+        if validate_name(&name).is_err() {
+            return false;
+        }
+        let key = DataKey::NameOwner(canonical_name_key(&env, &name));
+        !env.storage().instance().has(&key)
+    }
+
     /// Reads back an NGO's metadata URI, or `None` when it has none set.
     ///
     /// Never errors or panics: an unregistered address, and a registered
@@ -2089,34 +2127,35 @@ impl NgoRegistry {
         Ok(ngo)
     }
 
-    /// Returns whether `owner` currently has an NGO entry in the registry.
+    /// Reads the address that `owner` has proposed as the next owner, without
+    /// fetching the full NGO record. Read-only and unauthenticated.
     ///
-    /// Unlike `get_ngo`, an unknown address returns `false` instead of
-    /// `Error::NotRegistered`. This checks entry existence only: pending,
-    /// verified, expired-verification, and revoked entries all still have a
-    /// stored record and return `true`. Use `is_verified` or
-    /// `verification_status` when verification state matters. Never errors or
-    /// panics.
+    /// Returns `None` when `owner` is not registered, when no transfer is
+    /// pending, and after a transfer is cancelled or accepted. An accepted
+    /// transfer clears the field on the moved entry, so both the old owner
+    /// (now unregistered) and the new owner report `None`.
     ///
     /// # Examples
     ///
     /// ```rust,no_run
     /// # use soroban_sdk::{testutils::Address as _, Address, Env, String};
-    /// # use ngo_registry::{NgoRegistry, NgoRegistryArgs, NgoRegistryClient};
+    /// # use ngo_registry::{NgoRegistry, NgoRegistryClient};
     /// # let env = Env::default();
     /// # env.mock_all_auths();
-    /// # let admin = Address::generate(&env);
-    /// # let contract_id = env.register(NgoRegistry, NgoRegistryArgs::__constructor(&admin));
+    /// # let contract_id = env.register(NgoRegistry, ());
     /// # let client = NgoRegistryClient::new(&env, &contract_id);
-    /// let owner = Address::generate(&env);
-    /// assert!(!client.is_registered(&owner));
-    /// client.register(&owner, &String::from_str(&env, "Example NGO"));
-    /// assert!(client.is_registered(&owner));
-    /// client.unregister(&owner);
-    /// assert!(!client.is_registered(&owner));
+    /// # let admin = Address::generate(&env);
+    /// # client.init(&admin);
+    /// # let owner = Address::generate(&env);
+    /// # let new_owner = Address::generate(&env);
+    /// let name = String::from_str(&env, "Example NGO");
+    /// client.register(&owner, &name);
+    /// assert_eq!(client.pending_owner(&owner), None);
+    /// client.propose_owner_transfer(&owner, &new_owner);
+    /// assert_eq!(client.pending_owner(&owner), Some(new_owner));
     /// ```
-    pub fn is_registered(env: Env, owner: Address) -> bool {
-        env.storage().persistent().has(&DataKey::Ngo(owner))
+    pub fn pending_owner(env: Env, owner: Address) -> Option<Address> {
+        try_load_ngo(&env, &owner).and_then(|ngo| ngo.pending_owner)
     }
 
     /// Returns whether an address is a currently verified, registered NGO.
@@ -2537,9 +2576,9 @@ impl NgoRegistry {
     /// # let owner = Address::generate(&env);
     /// # let name = String::from_str(&env, "Example NGO");
     /// # client.register(&owner, &name);
-    /// client.touch_ngo(&owner);
+    /// client.bump_ngo_ttl(&owner);
     /// ```
-    pub fn touch_ngo(env: Env, owner: Address) -> Result<(), Error> {
+    pub fn bump_ngo_ttl(env: Env, owner: Address) -> Result<(), Error> {
         let ngo = load_ngo(&env, &owner)?;
         extend_instance_ttl(&env);
         if env

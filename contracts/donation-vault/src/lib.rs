@@ -249,6 +249,24 @@ pub struct MaxDepositPerStreamClearedEvent {
     pub data: (),
 }
 
+/// Event emitted when a per-token total deposit cap is configured.
+#[contractevent(topics = ["tokcapset"], data_format = "single-value")]
+#[allow(missing_docs)]
+pub struct TokenCapSetEvent {
+    #[topic]
+    pub token: Address,
+    pub cap: i128,
+}
+
+/// Event emitted when a per-token total deposit cap is cleared.
+#[contractevent(topics = ["tokcapclr"], data_format = "single-value")]
+#[allow(missing_docs)]
+pub struct TokenCapClearedEvent {
+    #[topic]
+    pub token: Address,
+    pub data: (),
+}
+
 /// Event emitted when the minimum stream duration is configured.
 #[contractevent(topics = ["mindur"], data_format = "single-value")]
 #[allow(missing_docs)]
@@ -401,7 +419,7 @@ pub struct NgoRecord {
     pub categories: u32,
     /// The address an ownership transfer has been offered to, if any.
     pub pending_owner: Option<Address>,
-    /// Optional ISO 3166-1 alpha-2 country code set by the owner.
+    /// ISO 3166-1 alpha-2 country code, if set.
     pub country_code: Option<String>,
 }
 
@@ -425,7 +443,7 @@ trait NgoRegistryInterface {
 // Debug and PartialEq let tests assert_eq! on a try_* callΓÇÖs full
 // Result<Result<Stream, _>, _> rather than unwrapping it by hand first,
 // and compare a whole stream at once instead of field by field.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Stream {
     /// The address that opened this stream and may cancel or top it up.
     pub donor: Address,
@@ -455,10 +473,55 @@ pub struct Stream {
     /// Explicit lifecycle state. Set to Active at creation, Cancelled on
     /// cancel_stream, and Drained when withdraw brings balance to zero.
     pub status: StreamStatus,
-    /// Set once by `cancel_stream`, never unset. Distinguishes a cancelled
-    /// stream (`rate == 0`, `balance == 0`) from one that simply ran dry
-    /// and was withdrawn in full (`balance == 0` but `rate` unchanged).
-    pub cancelled: bool,
+}
+
+impl Stream {
+    /// Returns whether this stream has been cancelled.
+    ///
+    /// Cancellation is stored only as [`StreamStatus::Cancelled`], so this
+    /// helper cannot disagree with [`Stream::status`].
+    pub fn is_cancelled(&self) -> bool {
+        self.status == StreamStatus::Cancelled
+    }
+}
+
+/// The 12-field stream layout written under `DataKey::Stream` before the
+/// redundant `cancelled` flag was removed. Kept only so reads can lazily
+/// migrate existing entries to the current [`Stream`] layout under
+/// `DataKey::StreamV2`.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+struct LegacyStream {
+    donor: Address,
+    ngo: Address,
+    token: Address,
+    rate: i128,
+    balance: i128,
+    withdrawn: i128,
+    created_at: u64,
+    start: u64,
+    last_update: u64,
+    memo: Bytes,
+    status: StreamStatus,
+    cancelled: bool,
+}
+
+impl From<LegacyStream> for Stream {
+    fn from(legacy: LegacyStream) -> Self {
+        Self {
+            donor: legacy.donor,
+            ngo: legacy.ngo,
+            token: legacy.token,
+            rate: legacy.rate,
+            balance: legacy.balance,
+            withdrawn: legacy.withdrawn,
+            created_at: legacy.created_at,
+            start: legacy.start,
+            last_update: legacy.last_update,
+            memo: legacy.memo,
+            status: legacy.status,
+        }
+    }
 }
 
 /// Explicit lifecycle state of a stream. Prior to this field a client had
@@ -611,7 +674,10 @@ pub enum DataKey {
     AdminRenounced,
     /// The next stream identifier to allocate.
     NextStreamId,
-    /// A donation stream keyed by its numeric identifier.
+    /// Legacy 12-field donation stream keyed by its numeric identifier.
+    ///
+    /// Read only during lazy migration to [`DataKey::StreamV2`]; new writes
+    /// always use the current key.
     Stream(u64),
     /// Whether fund-moving operations are currently paused.
     Paused,
@@ -674,6 +740,14 @@ pub enum DataKey {
     /// Optional maximum deposit (and post-top-up balance) per stream.
     /// Absent means "no ceiling". See `set_max_deposit_per_stream`.
     MaxDepositPerStream,
+    /// Optional maximum committed balance the vault may hold for a token.
+    /// Absent means "no cap". See `set_token_cap` and issue #437.
+    TokenCap(Address),
+    /// A current-layout donation stream keyed by its numeric identifier.
+    ///
+    /// Existing entries written under the legacy [`DataKey::Stream`] key are
+    /// lazily migrated here on first access.
+    StreamV2(u64),
 }
 
 #[contracterror]
@@ -820,6 +894,10 @@ pub enum Error {
     /// an unrelated contract. Storing it would make every registry check
     /// fail closed until the admin noticed and cleared it. See issue #403.
     InvalidRegistry = 45,
+    /// `create_stream` or `top_up` would push the token's committed balance
+    /// above the admin-configured per-token cap. See `set_token_cap` and
+    /// issue #437.
+    TokenCapExceeded = 46,
     // Error numbers are append-only: never renumber, reuse, or remove a
     // variant. New errors take the next unused number. See
     // docs/UPGRADE_POLICY.md.
@@ -878,7 +956,7 @@ fn extend_instance_ttl(env: &Env) {
 /// its donor and NGO between activity.
 fn extend_stream_ttl(env: &Env, stream_id: u64) {
     env.storage().persistent().extend_ttl(
-        &DataKey::Stream(stream_id),
+        &DataKey::StreamV2(stream_id),
         STREAM_LIFETIME_THRESHOLD,
         STREAM_BUMP_AMOUNT,
     );
@@ -897,31 +975,36 @@ fn extend_cancelled_stream_ttl(env: &Env, stream_id: u64, grace_ledgers: u32) ->
         .ok_or(Error::ArithmeticOverflow)?;
     env.storage()
         .persistent()
-        .extend_ttl(&DataKey::Stream(stream_id), bump_amount, bump_amount);
+        .extend_ttl(&DataKey::StreamV2(stream_id), bump_amount, bump_amount);
     Ok(())
 }
 
 /// Loads a stream from persistent storage, bumping its TTL on access so an
 /// actively used stream cannot be archived out from under its donor or NGO.
 fn load_stream(env: &Env, stream_id: u64) -> Result<Stream, Error> {
-    let stream: Stream = env
-        .storage()
-        .persistent()
-        .get(&DataKey::Stream(stream_id))
-        .ok_or(Error::StreamNotFound)?;
-    extend_stream_ttl(env, stream_id);
-    Ok(stream)
+    try_load_stream(env, stream_id).ok_or(Error::StreamNotFound)
 }
 
 /// Like [`load_stream`] for read paths where a missing id is a normal result
 /// (batch lookups and index scans): returns `None` but still bumps the TTL of
-/// every entry that exists.
+/// every entry that exists. Legacy streams stored under `DataKey::Stream`
+/// are converted and written to `DataKey::StreamV2` on first access.
 fn try_load_stream(env: &Env, stream_id: u64) -> Option<Stream> {
-    let stream: Stream = env
+    if let Some(stream) = env
+        .storage()
+        .persistent()
+        .get::<_, Stream>(&DataKey::StreamV2(stream_id))
+    {
+        extend_stream_ttl(env, stream_id);
+        return Some(stream);
+    }
+
+    let legacy: LegacyStream = env
         .storage()
         .persistent()
         .get(&DataKey::Stream(stream_id))?;
-    extend_stream_ttl(env, stream_id);
+    let stream = Stream::from(legacy);
+    save_stream(env, stream_id, &stream);
     Some(stream)
 }
 
@@ -930,7 +1013,7 @@ fn try_load_stream(env: &Env, stream_id: u64) -> Option<Stream> {
 fn save_stream(env: &Env, stream_id: u64, stream: &Stream) {
     env.storage()
         .persistent()
-        .set(&DataKey::Stream(stream_id), stream);
+        .set(&DataKey::StreamV2(stream_id), stream);
     extend_stream_ttl(env, stream_id);
 }
 
@@ -1280,6 +1363,28 @@ fn max_deposit_per_stream_cap(env: &Env) -> Option<i128> {
     env.storage().instance().get(&DataKey::MaxDepositPerStream)
 }
 
+/// Returns the admin-configured maximum committed balance for `token`, if any.
+/// `None` (the default) means no per-token total cap is enforced. See issue #437.
+fn token_cap_limit(env: &Env, token: &Address) -> Option<i128> {
+    env.storage()
+        .persistent()
+        .get(&DataKey::TokenCap(token.clone()))
+}
+
+/// Ensures adding `additional` units of `token` to the vault's committed
+/// balance does not exceed the token's configured deposit cap, if any.
+fn check_token_cap(env: &Env, token: &Address, additional: i128) -> Result<(), Error> {
+    if let Some(cap) = token_cap_limit(env, token) {
+        let next_committed = get_committed(env, token)
+            .checked_add(additional)
+            .ok_or(Error::ArithmeticOverflow)?;
+        if next_committed > cap {
+            return Err(Error::TokenCapExceeded);
+        }
+    }
+    Ok(())
+}
+
 /// Returns true when a stream holding `balance` at a per-second `rate` would
 /// deplete in fewer than `min_duration` seconds. A `min_duration` of `0`
 /// disables the check.
@@ -1320,8 +1425,13 @@ fn validate_stream_token_and_amount(
 
 /// The admin-configured limits shared by `create_stream_inner` and
 /// `preview_stream`: minimum deposit, maximum rate, maximum per-stream
-/// deposit, and minimum duration.
-fn validate_stream_config_limits(env: &Env, deposit: i128, rate: i128) -> Result<(), Error> {
+/// deposit, per-token total deposit cap, and minimum duration.
+fn validate_stream_config_limits(
+    env: &Env,
+    token: &Address,
+    deposit: i128,
+    rate: i128,
+) -> Result<(), Error> {
     if deposit < DonationVault::min_deposit(env.clone()) {
         return Err(Error::DepositTooLow);
     }
@@ -1337,6 +1447,8 @@ fn validate_stream_config_limits(env: &Env, deposit: i128, rate: i128) -> Result
             return Err(Error::DepositTooHigh);
         }
     }
+
+    check_token_cap(env, token, deposit)?;
 
     if depletes_before_min_duration(deposit, rate, min_duration_seconds(env)) {
         return Err(Error::StreamTooShort);
@@ -1469,7 +1581,6 @@ fn cancel_stream_inner(
     // Update state before the external token transfer
     stream.balance = 0;
     stream.rate = 0;
-    stream.cancelled = true;
     stream.last_update = now;
     stream.status = StreamStatus::Cancelled;
     save_stream(env, stream_id, &stream);
@@ -1558,10 +1669,10 @@ fn create_stream_inner(
     }
 
     // Admin-configured limits: minimum deposit (issue #76), per-second rate
-    // ceiling (issue #339), per-stream deposit ceiling, and minimum lifespan
-    // (issue #340). Shared with `preview_stream` so the two can never disagree
-    // on these checks.
-    validate_stream_config_limits(&env, deposit, rate)?;
+    // ceiling (issue #339), per-stream deposit ceiling, per-token total
+    // deposit cap (issue #437), and minimum lifespan (issue #340). Shared
+    // with `preview_stream` so the two can never disagree on these checks.
+    validate_stream_config_limits(&env, &token, deposit, rate)?;
 
     // Per-donor stream cap (issue #94). Read before the token transfer
     // so a rejected donor is rejected without moving funds.
@@ -1610,7 +1721,6 @@ fn create_stream_inner(
         last_update: now,
         memo: memo.clone(),
         status: StreamStatus::Active,
-        cancelled: false,
     };
 
     // Load any legacy totals before adding the stream to storage.
@@ -1986,12 +2096,12 @@ impl DonationVault {
     /// let stream = client.get_stream(&stream_id);
     /// assert_eq!(stream.balance, 1_000);
     /// assert_eq!(stream.rate, 10);
-    /// assert!(!stream.cancelled);
+    /// assert!(!stream.is_cancelled());
     ///
-    /// // Once cancelled, `cancelled` stays true even though a drained
+    /// // Once cancelled, `status` stays Cancelled even though a drained
     /// // (fully withdrawn) stream would also show `rate == 0 && balance == 0`.
     /// client.cancel_stream(&stream_id);
-    /// assert!(client.get_stream(&stream_id).cancelled);
+    /// assert!(client.get_stream(&stream_id).is_cancelled());
     /// ```
     pub fn get_stream(env: Env, stream_id: u64) -> Result<Stream, Error> {
         load_stream(&env, stream_id)
@@ -2077,7 +2187,7 @@ impl DonationVault {
     /// Lists every stream id belonging to `donor`, in creation order.
     ///
     /// Cancelled streams are still included because their records are kept
-    /// (callers can inspect `status`/`cancelled`). This is a read-only view.
+    /// (callers can inspect `status`). This is a read-only view.
     pub fn streams_by_donor(env: Env, donor: Address) -> Vec<u64> {
         let total: u64 = env
             .storage()
@@ -2522,9 +2632,9 @@ impl DonationVault {
     /// let stream_id = client.create_stream(&donor, &ngo, &sac.address(), &1_000, &10);
     ///
     /// // Anyone can keep the stream's storage alive, no auth required.
-    /// client.extend_stream(&stream_id);
+    /// client.bump_stream_ttl(&stream_id);
     /// ```
-    pub fn extend_stream(env: Env, stream_id: u64) -> Result<(), Error> {
+    pub fn bump_stream_ttl(env: Env, stream_id: u64) -> Result<(), Error> {
         load_stream(&env, stream_id)?;
         Ok(())
     }
@@ -2835,6 +2945,14 @@ impl DonationVault {
     /// ceiling without maintaining a separate off-chain copy.
     pub fn max_fee_bps(_env: Env) -> u32 {
         MAX_FEE_BPS
+    }
+
+    /// Returns the maximum stream memo length, in bytes.
+    ///
+    /// This is exposed on-chain so clients and forms can validate memo lengths
+    /// against the contract's cap without hard-coding `MAX_MEMO_BYTES`.
+    pub fn max_memo_len(_env: Env) -> u32 {
+        MAX_MEMO_BYTES
     }
 
     /// Sets a per-token protocol fee override, in basis points (issue
@@ -3217,6 +3335,59 @@ impl DonationVault {
         max_deposit_per_stream_cap(&env)
     }
 
+    /// Sets the maximum total committed balance the vault may hold for
+    /// `token`. Admin-gated. Emits a `tokcapset` event.
+    ///
+    /// `create_stream` and `top_up` reject deposits that would push
+    /// `committed_balance(token)` above `cap` with `Error::TokenCapExceeded`.
+    /// Lowering the cap below the current committed balance is allowed:
+    /// existing streams continue normally, while new deposits and top-ups are
+    /// rejected until withdrawals or cancellations bring committed balance
+    /// back below the cap. See issue #437.
+    pub fn set_token_cap(env: Env, token: Address, cap: i128) -> Result<(), Error> {
+        require_admin(&env)?;
+        if cap <= 0 {
+            return Err(Error::InvalidAmount);
+        }
+        let key = DataKey::TokenCap(token.clone());
+        env.storage().persistent().set(&key, &cap);
+        env.storage().persistent().extend_ttl(
+            &key,
+            INSTANCE_LIFETIME_THRESHOLD,
+            INSTANCE_BUMP_AMOUNT,
+        );
+        extend_instance_ttl(&env);
+
+        TokenCapSetEvent { token, cap }.publish(&env);
+
+        Ok(())
+    }
+
+    /// Removes the total deposit cap for `token` so committed balance is
+    /// uncapped. Admin-gated. Emits a `tokcapclr` event.
+    ///
+    /// If no cap was set for `token`, this is a clean no-op returning `Ok(())`
+    /// without modifying storage or emitting an event.
+    pub fn clear_token_cap(env: Env, token: Address) -> Result<(), Error> {
+        require_admin(&env)?;
+        let key = DataKey::TokenCap(token.clone());
+        if !env.storage().persistent().has(&key) {
+            return Ok(());
+        }
+        env.storage().persistent().remove(&key);
+        extend_instance_ttl(&env);
+
+        TokenCapClearedEvent { token, data: () }.publish(&env);
+
+        Ok(())
+    }
+
+    /// Reads back the configured maximum total committed balance for `token`,
+    /// if any. `None` means no cap is enforced. See `set_token_cap`.
+    pub fn token_cap(env: Env, token: Address) -> Option<i128> {
+        token_cap_limit(&env, &token)
+    }
+
     /// Sets the shortest allowed time to depletion, in seconds. Admin-gated.
     /// `create_stream` and `modify_rate` reject a stream whose deposit would
     /// drain in fewer than this many seconds with `Error::StreamTooShort`.
@@ -3469,7 +3640,7 @@ impl DonationVault {
         let error = require_not_paused(&env)
             .err()
             .or_else(|| validate_stream_token_and_amount(&env, &token, deposit, rate).err())
-            .or_else(|| validate_stream_config_limits(&env, deposit, rate).err())
+            .or_else(|| validate_stream_config_limits(&env, &token, deposit, rate).err())
             .map(|error| error as u32);
 
         StreamPreview {
@@ -3646,7 +3817,7 @@ impl DonationVault {
         let mut stream = load_stream(&env, stream_id)?;
 
         stream.donor.require_auth();
-        if stream.cancelled {
+        if stream.is_cancelled() {
             return Err(Error::StreamCancelled);
         }
         if stream.status == StreamStatus::Paused {
@@ -3709,7 +3880,7 @@ impl DonationVault {
 
         stream.donor.require_auth();
 
-        if stream.cancelled {
+        if stream.is_cancelled() {
             return Err(Error::StreamCancelled);
         }
 
@@ -3740,7 +3911,7 @@ impl DonationVault {
         let mut stream = load_stream(&env, stream_id)?;
 
         stream.donor.require_auth();
-        if stream.cancelled {
+        if stream.is_cancelled() {
             return Err(Error::StreamCancelled);
         }
         if stream.status != StreamStatus::Paused {
@@ -4231,7 +4402,7 @@ impl DonationVault {
     /// let refund = client.cancel_stream(&stream_id);
     /// assert_eq!(refund, 800);
     /// assert_eq!(client.get_stream(&stream_id).balance, 0);
-    /// assert!(client.get_stream(&stream_id).cancelled);
+    /// assert!(client.get_stream(&stream_id).is_cancelled());
     /// ```
     pub fn cancel_stream(env: Env, stream_id: u64) -> Result<i128, Error> {
         let stream = load_stream(&env, stream_id)?;
@@ -4239,7 +4410,7 @@ impl DonationVault {
         stream.donor.require_auth();
 
         // Return early if the stream is already cancelled to avoid rewriting storage
-        if stream.cancelled {
+        if stream.is_cancelled() {
             return Err(Error::StreamCancelled);
         }
 
@@ -4338,7 +4509,7 @@ impl DonationVault {
                 Some(_) => {}
             }
 
-            if stream.cancelled {
+            if stream.is_cancelled() {
                 return Err(Error::StreamCancelled);
             }
 
@@ -4418,7 +4589,7 @@ impl DonationVault {
     /// let refund = client.rescue_stream(&stream_id);
     /// assert_eq!(refund, 1_000);
     /// assert_eq!(client.get_stream(&stream_id).balance, 0);
-    /// assert!(client.get_stream(&stream_id).cancelled);
+    /// assert!(client.get_stream(&stream_id).is_cancelled());
     /// ```
     pub fn rescue_stream(env: Env, stream_id: u64) -> Result<i128, Error> {
         require_admin(&env)?;
@@ -4434,7 +4605,7 @@ impl DonationVault {
 
         let mut stream = load_stream(&env, stream_id)?;
 
-        if stream.cancelled {
+        if stream.is_cancelled() {
             return Err(Error::StreamCancelled);
         }
 
@@ -4451,7 +4622,6 @@ impl DonationVault {
         let now = env.ledger().timestamp();
         stream.balance = 0;
         stream.rate = 0;
-        stream.cancelled = true;
         stream.last_update = now;
         stream.status = StreamStatus::Cancelled;
         save_stream(&env, stream_id, &stream);
@@ -4520,7 +4690,7 @@ impl DonationVault {
 
         stream.donor.require_auth();
 
-        if stream.cancelled {
+        if stream.is_cancelled() {
             return Err(Error::StreamCancelled);
         }
 
@@ -4545,6 +4715,11 @@ impl DonationVault {
                 return Err(Error::DepositTooHigh);
             }
         }
+
+        // Optional per-token total deposit cap (issue #437): reject the top-up
+        // if it would push the token's post-settlement committed balance above
+        // the configured cap.
+        check_token_cap(&env, &stream.token, amount)?;
 
         // Update state before the external token transfer
         stream.balance = stream
@@ -4599,7 +4774,7 @@ impl DonationVault {
 
         let mut stream = load_stream(&env, stream_id)?;
         stream.donor.require_auth();
-        if stream.cancelled {
+        if stream.is_cancelled() {
             return Err(Error::StreamCancelled);
         }
         if stream.status == StreamStatus::Paused {
@@ -4693,7 +4868,7 @@ impl DonationVault {
         stream.donor.require_auth();
         let old_rate = stream.rate;
 
-        if stream.cancelled {
+        if stream.is_cancelled() {
             return Err(Error::StreamCancelled);
         }
 
@@ -4746,7 +4921,7 @@ impl DonationVault {
 
         stream.donor.require_auth();
 
-        if stream.cancelled {
+        if stream.is_cancelled() {
             return Err(Error::StreamCancelled);
         }
 
