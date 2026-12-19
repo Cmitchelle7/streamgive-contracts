@@ -896,7 +896,7 @@ fn delete_ngo_entry(env: &Env, owner: &Address) -> Result<(), Error> {
         .unwrap_or(0);
     let new_ngo_count = count.checked_sub(1).ok_or(Error::ArithmeticOverflow)?;
 
-    // Keep `verified_count` and the name indexes in step with the entry
+    // Keep `verified_count` and the name index in step with the entry
     // being removed, capturing the name so the uniqueness claim can be freed
     // below.
     let mut maybe_name: Option<String> = None;
@@ -1371,6 +1371,27 @@ impl NgoRegistry {
         RegisterEvent { owner, name }.publish(&env);
 
         Ok(())
+    }
+
+    /// Returns the maximum accepted NGO name length, in bytes.
+    ///
+    /// Callers and forms can read this instead of hard-coding `200`. Names
+    /// longer than this are rejected by `register` and `update_name` with
+    /// `Error::NameTooLong`.
+    ///
+    /// # Examples
+    ///
+    /// ```rust,no_run
+    /// # use soroban_sdk::{testutils::Address as _, Address, Env};
+    /// # use ngo_registry::{NgoRegistry, NgoRegistryClient};
+    /// # let env = Env::default();
+    /// # env.mock_all_auths();
+    /// # let contract_id = env.register(NgoRegistry, ());
+    /// # let client = NgoRegistryClient::new(&env, &contract_id);
+    /// assert_eq!(client.max_name_len(), 200);
+    /// ```
+    pub fn max_name_len(_env: Env) -> u32 {
+        MAX_NGO_NAME_LEN
     }
 
     /// Deprecated alias of `ngo_count`.

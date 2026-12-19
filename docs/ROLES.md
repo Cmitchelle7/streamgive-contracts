@@ -77,6 +77,7 @@ for what works while the vault is paused, and the
 | `reduce_balance` | Donor | The stream's donor. Returns unspent balance while keeping the stream active. |
 | `top_up` | Donor | The stream's donor. |
 | `modify_rate` | Donor | The stream's donor. |
+| `reduce_balance` | Donor | The stream's donor. Withdraws uncommitted balance back to the donor without cancelling the stream. |
 | `transfer_stream` | Donor | The stream's donor. |
 | `pause_stream` | Donor | The stream's donor. |
 | `resume_stream` | Donor | The stream's donor. |
@@ -97,6 +98,7 @@ for what works while the vault is paused, and the
 | `streams_by_donor` | Anyone | View. |
 | `donor_totals` | Anyone | View. |
 | `donor_stream_count` | Anyone | View. Counts every stream the donor has created, cancelled ones included. |
+| `remaining_stream_slots` | Anyone | View. Returns the per-donor cap minus streams created, clamped at zero. |
 | `streams_by_ngo` | Anyone | View. |
 | `active_streams_by_ngo` | Anyone | View. Pages only `Active` and `Paused` streams. |
 | `stream_count` | Anyone | View. |
@@ -112,6 +114,8 @@ for what works while the vault is paused, and the
 | `fee_bps` | Anyone | View. |
 | `max_fee_bps` | Anyone | View. |
 | `token_fee_bps` | Anyone | View. |
+| `has_token_fee_override` | Anyone | View. Reports whether the token has a configured fee override rather than using the global default. |
+| `batch_limits` | Anyone | View. Returns the batch and page caps enforced by batch and paginated entry points. |
 | `allowed_tokens` | Anyone | View. |
 | `min_deposit` | Anyone | View. |
 | `cancel_grace_ledgers` | Anyone | View. |
@@ -182,6 +186,7 @@ for what works while the vault is paused, and the
 | `pending_owner` | Anyone | View. |
 | `is_verified` | Anyone | View. |
 | `ngo_count` | Anyone | View. |
+| `max_name_len` | Anyone | View. Returns the maximum NGO name length in bytes. |
 | `verified_count` | Anyone | View. |
 | `verify_period` | Anyone | View. |
 | `registrations_paused` | Anyone | View. |

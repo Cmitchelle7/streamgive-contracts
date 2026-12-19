@@ -638,6 +638,21 @@ pub struct ActiveStreamsPage {
     pub next: u32,
 }
 
+/// Batch and page caps enforced by the vault's batch entry points, returned
+/// by `batch_limits`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BatchLimits {
+    /// Maximum number of stream ids accepted by `get_streams`.
+    pub max_batch_get_streams: u32,
+    /// Maximum number of streams settled in one `withdraw_batch` call.
+    pub max_batch_withdraw_streams: u32,
+    /// Maximum number of streams cancelled in one `cancel_streams` call.
+    pub max_batch_cancel_streams: u32,
+    /// Maximum number of stream ids returned by `streams_by_ngo` in one page.
+    pub max_streams_by_ngo: u32,
+}
+
 /// A read-only estimate of a new stream, returned by `preview_stream`.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -2188,6 +2203,34 @@ impl DonationVault {
             .unwrap_or(0)
     }
 
+    /// Returns how many more streams `donor` may create before reaching the
+    /// current per-donor cap.
+    ///
+    /// This is `max_streams_per_donor() - donor_stream_count(donor)`, clamped
+    /// at zero when the cap has been lowered below streams already created.
+    /// Cancelled streams still count, matching `donor_stream_count` and the
+    /// check in `create_stream`. This is a read-only view requiring no auth.
+    ///
+    /// # Examples
+    ///
+    /// ```rust,no_run
+    /// # use soroban_sdk::{testutils::Address as _, Address, Env};
+    /// # use donation_vault::{DonationVault, DonationVaultClient};
+    /// # let env = Env::default();
+    /// # env.mock_all_auths();
+    /// # let contract_id = env.register(DonationVault, ());
+    /// # let client = DonationVaultClient::new(&env, &contract_id);
+    /// # let admin = Address::generate(&env);
+    /// # client.init(&admin);
+    /// let donor = Address::generate(&env);
+    /// assert_eq!(client.remaining_stream_slots(&donor), 100);
+    /// ```
+    pub fn remaining_stream_slots(env: Env, donor: Address) -> u64 {
+        let cap = Self::max_streams_per_donor(env.clone());
+        let used = Self::donor_stream_count(env, donor);
+        cap.saturating_sub(used)
+    }
+
     /// Returns committed and gross withdrawn funds for the donor and token.
     /// Requires no authorization and does not mutate storage.
     pub fn donor_totals(env: Env, donor: Address, token: Address) -> Result<DonorTotals, Error> {
@@ -3002,6 +3045,62 @@ impl DonationVault {
     /// ```
     pub fn token_fee_bps(env: Env, token: Address) -> u32 {
         effective_fee_bps(&env, &token)
+    }
+
+    /// Reports whether `token` has a per-token fee override configured.
+    ///
+    /// Returns `true` when `set_token_fee_bps` has been called for `token`
+    /// and `clear_token_fee_bps` has not removed it yet, including when the
+    /// override is zero. Returns `false` when `token_fee_bps` is falling back
+    /// to the global default.
+    ///
+    /// # Examples
+    ///
+    /// ```rust,no_run
+    /// # use soroban_sdk::{testutils::Address as _, Address, Env};
+    /// # use donation_vault::{DonationVault, DonationVaultClient};
+    /// # let env = Env::default();
+    /// # env.mock_all_auths();
+    /// # let contract_id = env.register(DonationVault, ());
+    /// # let client = DonationVaultClient::new(&env, &contract_id);
+    /// # let admin = Address::generate(&env);
+    /// # client.init(&admin);
+    /// let token = Address::generate(&env);
+    /// assert!(!client.has_token_fee_override(&token));
+    /// ```
+    pub fn has_token_fee_override(env: Env, token: Address) -> bool {
+        env.storage().persistent().has(&DataKey::TokenFeeBps(token))
+    }
+
+    /// Returns the batch and page caps enforced by the vault.
+    ///
+    /// Exposes the limits that batch and paginated entry points apply so
+    /// clients do not have to hard-code them:
+    ///
+    /// - `max_batch_get_streams`: `MAX_BATCH_GET_STREAMS` (`get_streams`)
+    /// - `max_batch_withdraw_streams`: `MAX_BATCH_WITHDRAW_STREAMS` (`withdraw_batch`)
+    /// - `max_batch_cancel_streams`: `MAX_BATCH_CANCEL_STREAMS` (`cancel_streams`)
+    /// - `max_streams_by_ngo`: `MAX_STREAMS_BY_NGO` (`streams_by_ngo` and `active_streams_by_ngo`)
+    ///
+    /// # Examples
+    ///
+    /// ```rust,no_run
+    /// # use soroban_sdk::{testutils::Address as _, Address, Env};
+    /// # use donation_vault::{DonationVault, DonationVaultClient};
+    /// # let env = Env::default();
+    /// # env.mock_all_auths();
+    /// # let contract_id = env.register(DonationVault, ());
+    /// # let client = DonationVaultClient::new(&env, &contract_id);
+    /// let limits = client.batch_limits();
+    /// assert_eq!(limits.max_batch_withdraw_streams, 20);
+    /// ```
+    pub fn batch_limits(_env: Env) -> BatchLimits {
+        BatchLimits {
+            max_batch_get_streams: MAX_BATCH_GET_STREAMS,
+            max_batch_withdraw_streams: MAX_BATCH_WITHDRAW_STREAMS,
+            max_batch_cancel_streams: MAX_BATCH_CANCEL_STREAMS,
+            max_streams_by_ngo: MAX_STREAMS_BY_NGO,
+        }
     }
 
     /// Returns the configured token allowlist for frontend token pickers.

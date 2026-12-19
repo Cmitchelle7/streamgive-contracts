@@ -3226,6 +3226,61 @@ fn max_streams_per_donor_defaults_to_100() {
 }
 
 #[test]
+fn remaining_stream_slots_tracks_cap_and_creation() {
+    let s = setup();
+    s.token_admin.mint(&s.donor, &10_000);
+
+    assert_eq!(s.client.remaining_stream_slots(&s.donor), 100);
+
+    s.client.set_max_streams_per_donor(&3);
+    assert_eq!(s.client.remaining_stream_slots(&s.donor), 3);
+
+    for expected_remaining in [2, 1, 0] {
+        s.client
+            .create_stream(&s.donor, &s.ngo, &s.token.address, &1_000, &10);
+        assert_eq!(
+            s.client.remaining_stream_slots(&s.donor),
+            expected_remaining
+        );
+    }
+
+    // Cancelling does not free a slot: cancelled streams still count.
+    s.client.cancel_stream(&0);
+    assert_eq!(s.client.donor_stream_count(&s.donor), 3);
+    assert_eq!(s.client.remaining_stream_slots(&s.donor), 0);
+
+    let result = s
+        .client
+        .try_create_stream(&s.donor, &s.ngo, &s.token.address, &1_000, &10);
+    assert_eq!(result, Err(Ok(Error::StreamLimitExceeded)));
+
+    // Another donor starts with the full cap available.
+    let other_donor = Address::generate(&s.env);
+    assert_eq!(s.client.remaining_stream_slots(&other_donor), 3);
+}
+
+#[test]
+fn remaining_stream_slots_never_goes_below_zero() {
+    let s = setup();
+    s.token_admin.mint(&s.donor, &10_000);
+    s.client.set_max_streams_per_donor(&5);
+
+    for _ in 0..3 {
+        s.client
+            .create_stream(&s.donor, &s.ngo, &s.token.address, &1_000, &10);
+    }
+    assert_eq!(s.client.remaining_stream_slots(&s.donor), 2);
+
+    // Lowering the cap below the donor's current count clamps at zero.
+    s.client.set_max_streams_per_donor(&1);
+    assert_eq!(s.client.remaining_stream_slots(&s.donor), 0);
+
+    // Raising it again restores the arithmetic cap minus count.
+    s.client.set_max_streams_per_donor(&4);
+    assert_eq!(s.client.remaining_stream_slots(&s.donor), 1);
+}
+
+#[test]
 fn zero_decimal_token_accrual_and_fee_rounding() {
     // 0-decimal token: 1 token = 1 unit (no fractional parts)
     let s = setup();
@@ -9443,7 +9498,8 @@ fn repeated_pauses_pay_only_for_the_active_seconds() {
 fn a_cliff_stream_paused_before_its_start_accrues_from_the_resume_time() {
     let s = setup();
     s.token_admin.mint(&s.donor, &1_000);
-    let start = s.env.ledger().timestamp() + 100;
+    s.env.ledger().with_mut(|l| l.timestamp = 1_000);
+    let start = 2_000;
     let stream_id =
         s.client
             .create_stream_with_start(&s.donor, &s.ngo, &s.token.address, &1_000, &10, &start);

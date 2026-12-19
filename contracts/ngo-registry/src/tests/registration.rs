@@ -14,6 +14,13 @@ use soroban_sdk::{symbol_short, vec, IntoVal, Symbol, Val, Vec};
 // ── register and unregister ───────────────────────────────────────────────────
 
 #[test]
+fn max_name_len_is_exposed_on_chain() {
+    let (_env, client, _admin) = setup();
+    assert_eq!(client.max_name_len(), MAX_NGO_NAME_LEN);
+    assert_eq!(client.max_name_len(), 200);
+}
+
+#[test]
 fn register_ngo_stores_unverified_entry() {
     let (env, client, _admin) = setup();
     let owner = Address::generate(&env);
@@ -1634,6 +1641,7 @@ fn ngo_owner_transfer_preserves_all_ngo_metadata() {
         Ngo {
             owner: new_owner,
             pending_owner: None,
+            country_code: None,
             ..ngo_before
         }
     );
